@@ -124,7 +124,7 @@ impl Render for MyView {
 - `editor.update(cx, |e, cx| e.set_text(md, cx))` — 替换编辑器文本内容（`set_text_preserving_scroll` 可保持当前滚动位置）
 - `editor.update(cx, |e, cx| e.set_theme(MarkdownTheme::dark(), cx))` — 动态切换主题
 - `editor.update(cx, |e, cx| e.set_show_line_numbers(true, cx))` — 切换行号显示
-- `editor.update(cx, |e, cx| e.set_search_query("query", false, cx))` — 高亮全部匹配并跳转到最近命中项（推荐配合 `.on_find(|window, cx| ...)` 注入宿主风格查找条，以及 `next_search_match` / `prev_search_match` / `clear_search`；未注册 `on_find` 时 `Find` 默认为空操作，`FindNext` / `FindPrevious` 仍可跳转已有搜索匹配）
+- `editor.update(cx, |e, cx| e.set_search_query("query", false, cx))` — 高亮全部匹配并跳转到最近命中项（推荐配合 `.on_find(|window, cx| ...)` 注入宿主风格查找条，以及 `next_search_match` / `prev_search_match` / `clear_search`；未注册 `on_find` 时 `Find` 会向上传播给宿主外层快捷键处理，`FindNext` / `FindPrevious` 仍可跳转已有搜索匹配）
 
 ## 默认快捷键
 

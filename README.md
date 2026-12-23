@@ -124,7 +124,7 @@ impl Render for MyView {
 - `editor.update(cx, |e, cx| e.set_text(md, cx))` — replace document text (`set_text_preserving_scroll` keeps the current scroll offset)
 - `editor.update(cx, |e, cx| e.set_theme(MarkdownTheme::dark(), cx))` — switch theme dynamically
 - `editor.update(cx, |e, cx| e.set_show_line_numbers(true, cx))` — toggle gutter line numbers
-- `editor.update(cx, |e, cx| e.set_search_query("query", false, cx))` — highlight all matches and jump to the nearest match (pair with `.on_find(|window, cx| ...)` to open a host-styled search bar, plus `next_search_match`, `prev_search_match`, and `clear_search`; if `on_find` is not registered, `Find` is a no-op while `FindNext` / `FindPrevious` still navigate active matches)
+- `editor.update(cx, |e, cx| e.set_search_query("query", false, cx))` — highlight all matches and jump to the nearest match (pair with `.on_find(|window, cx| ...)` to open a host-styled search bar, plus `next_search_match`, `prev_search_match`, and `clear_search`; if `on_find` is not registered, `Find` propagates to outer host handlers while `FindNext` / `FindPrevious` still navigate active matches)
 
 ## Default Keybindings
 

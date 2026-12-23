@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-23
+
+### Fixed
+
+- **`gpui-markdown-editor`**:
+  - Propagate unhandled `Find` actions (`cx.propagate()`) when no `on_find` callback is registered so host applications can still handle `Cmd/Ctrl+F` globally.
+  - Clear active IME `marked_range` (`unmark_text`) when selecting a search match to avoid stale composition ranges.
+
 ## [0.1.2] - 2026-12-23
 
 ### Added

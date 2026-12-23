@@ -152,6 +152,7 @@ impl SearchState {
     pub(crate) fn select_match(&mut self, state: &mut EditorState, idx: usize) -> bool {
         if let Some(range) = self.matches.get(idx).cloned() {
             self.active_match = Some(idx);
+            state.unmark_text();
             state.set_selection(range.start, range.end);
             true
         } else {
@@ -241,7 +242,8 @@ impl MarkdownEditor {
     /// design system and drive [`Self::set_search_query`], [`Self::next_search_match`],
     /// [`Self::prev_search_match`], and [`Self::clear_search`].
     ///
-    /// When no `on_find` callback is registered, triggering [`Find`] is a no-op; [`FindNext`]
+    /// When no `on_find` callback is registered, [`Find`] propagates (`cx.propagate()`) so a host
+    /// application's outer shortcut or menu handler can still receive it; [`FindNext`]
     /// (`Cmd+G` / `Ctrl+G` / `F3`) and [`FindPrevious`] (`Cmd+Shift+G` / `Ctrl+Shift+G` /
     /// `Shift+F3`) still navigate any active search matches set via [`Self::set_search_query`].
     pub fn on_find(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
@@ -994,6 +996,8 @@ impl MarkdownEditor {
     fn action_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(cb) = &self.on_find {
             cb(window, cx);
+        } else {
+            cx.propagate();
         }
     }
 
@@ -1396,5 +1400,18 @@ mod tests {
         assert!(search.clear());
         assert!(search.query.is_empty());
         assert!(!search.clear());
+    }
+
+    #[test]
+    fn search_selection_clears_active_ime_marked_range() {
+        let mut editor_state = EditorState::new("hello world hello");
+        editor_state.replace_and_mark_text_in_range(Some(0..0), "pre", None);
+        assert!(editor_state.marked_range().is_some());
+
+        let mut search = SearchState::default();
+        let (count, selected) = search.set_query(&mut editor_state, "hello", false);
+        assert_eq!(count, 2);
+        assert!(selected);
+        assert!(editor_state.marked_range().is_none());
     }
 }
