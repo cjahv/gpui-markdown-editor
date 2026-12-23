@@ -1,0 +1,11 @@
+[package]
+name = "desktop-demo"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+gpui.workspace = true
+gpui_platform = { workspace = true, features = ["font-kit", "runtime_shaders"] }
+gpui-markdown-core.workspace = true
+gpui-markdown-editor = { workspace = true, features = ["syntax-highlight"] }

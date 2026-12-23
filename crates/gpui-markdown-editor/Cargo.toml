@@ -1,0 +1,22 @@
+[package]
+name = "gpui-markdown-editor"
+description = "Inline WYSIWYG (Typora / Obsidian Live Preview style) Markdown editor component for GPUI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["gpui-upstream"]
+gpui-upstream = ["dep:gpui"]
+gpui-pre = ["dep:gpui_pre"]
+syntax-highlight = ["dep:syntect"]
+
+[dependencies]
+gpui-markdown-core.workspace = true
+gpui = { workspace = true, optional = true }
+gpui_pre = { package = "gpui-pre", version = "0.3", optional = true }
+syntect = { version = "5", default-features = false, features = ["default-fancy"], optional = true }

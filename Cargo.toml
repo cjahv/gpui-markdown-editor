@@ -1,0 +1,25 @@
+[workspace]
+members = [
+    "crates/gpui-markdown-core",
+    "crates/gpui-markdown-editor",
+    "examples/desktop-demo",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/cjahv/gpui-markdown-editor"
+authors = ["cjahv"]
+keywords = ["gpui", "markdown", "editor", "wysiwyg", "live-preview"]
+categories = ["gui", "text-editors"]
+
+[workspace.dependencies]
+gpui = "0.3"
+gpui_platform = "0.3"
+pulldown-cmark = { version = "0.13", default-features = false }
+ropey = "1.6"
+unicode-segmentation = "1.12"
+gpui-markdown-core = { version = "0.1.0", path = "crates/gpui-markdown-core" }
+gpui-markdown-editor = { version = "0.1.0", path = "crates/gpui-markdown-editor" }
