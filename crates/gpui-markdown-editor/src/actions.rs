@@ -40,6 +40,9 @@ actions!(
         ToggleItalic,
         ToggleCode,
         ToggleStrikethrough,
+        Find,
+        FindNext,
+        FindPrevious,
     ]
 );
 
@@ -63,6 +66,8 @@ pub fn bind_default_keybindings(cx: &mut App) {
         KeyBinding::new("end", End, Some(KEY_CONTEXT)),
         KeyBinding::new("shift-home", SelectHome, Some(KEY_CONTEXT)),
         KeyBinding::new("shift-end", SelectEnd, Some(KEY_CONTEXT)),
+        KeyBinding::new("f3", FindNext, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-f3", FindPrevious, Some(KEY_CONTEXT)),
         // macOS shortcuts
         KeyBinding::new("alt-left", WordLeft, Some(KEY_CONTEXT)),
         KeyBinding::new("alt-right", WordRight, Some(KEY_CONTEXT)),
@@ -84,6 +89,9 @@ pub fn bind_default_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-i", ToggleItalic, Some(KEY_CONTEXT)),
         KeyBinding::new("cmd-e", ToggleCode, Some(KEY_CONTEXT)),
         KeyBinding::new("cmd-shift-x", ToggleStrikethrough, Some(KEY_CONTEXT)),
+        KeyBinding::new("cmd-f", Find, Some(KEY_CONTEXT)),
+        KeyBinding::new("cmd-g", FindNext, Some(KEY_CONTEXT)),
+        KeyBinding::new("cmd-shift-g", FindPrevious, Some(KEY_CONTEXT)),
         // Windows / Linux shortcuts
         KeyBinding::new("ctrl-left", WordLeft, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-right", WordRight, Some(KEY_CONTEXT)),
@@ -102,5 +110,8 @@ pub fn bind_default_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-i", ToggleItalic, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-e", ToggleCode, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-x", ToggleStrikethrough, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-f", Find, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-g", FindNext, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-shift-g", FindPrevious, Some(KEY_CONTEXT)),
     ]);
 }

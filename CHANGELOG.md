@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-23
+
+### Added
+
+- **`gpui-markdown-editor`**:
+  - `actions::{Find, FindNext, FindPrevious}` actions and cross-platform default keybindings in `bind_default_keybindings` (`Cmd/Ctrl+F`, `Cmd/Ctrl+G`, `Cmd/Ctrl+Shift+G`, `F3`, `Shift+F3`) scoped to `KEY_CONTEXT`.
+  - `MarkdownEditor::on_find(|window, cx| ...)` callback hook so host applications can open or focus a custom search bar and drive the existing `set_search_query` / `next_search_match` / `prev_search_match` / `clear_search` APIs.
+  - Built-in `FindNext` / `FindPrevious` action handlers wired directly to `next_search_match` / `prev_search_match`.
+
+### Fixed
+
+- **`gpui-markdown-editor`**:
+  - Prevented integer underflow in `refresh_search_matches` when document edits remove the last remaining search match.
+
 ## [0.1.1] - 2026-12-23
 
 ### Added

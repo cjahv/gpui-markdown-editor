@@ -102,6 +102,10 @@ impl MyView {
                 .on_link_click(|url, _window, _cx| {
                     let _ = url;
                 })
+                .on_find(|_window, _cx| {
+                    // Open or focus your host app's search bar, then call
+                    // `set_search_query`, `next_search_match`, `prev_search_match`, `clear_search`.
+                })
         });
         Self { editor }
     }
@@ -117,14 +121,17 @@ impl Render for MyView {
 ### Common Runtime Methods
 
 - `editor.read(cx).text()` — read the current Markdown source string
-- `editor.update(cx, |e, cx| e.set_text(md, cx))` — replace document text
+- `editor.update(cx, |e, cx| e.set_text(md, cx))` — replace document text (`set_text_preserving_scroll` keeps the current scroll offset)
 - `editor.update(cx, |e, cx| e.set_theme(MarkdownTheme::dark(), cx))` — switch theme dynamically
 - `editor.update(cx, |e, cx| e.set_show_line_numbers(true, cx))` — toggle gutter line numbers
+- `editor.update(cx, |e, cx| e.set_search_query("query", false, cx))` — highlight all matches and jump to the nearest match (pair with `.on_find(|window, cx| ...)` to open a host-styled search bar, plus `next_search_match`, `prev_search_match`, and `clear_search`; if `on_find` is not registered, `Find` is a no-op while `FindNext` / `FindPrevious` still navigate active matches)
 
 ## Default Keybindings
 
 | Action | macOS | Windows / Linux |
 |---|---|---|
+| Find (invokes `.on_find`) | `Cmd+F` | `Ctrl+F` |
+| Find Next / Previous | `Cmd+G` / `Cmd+Shift+G` (`F3` / `Shift+F3`) | `Ctrl+G` / `Ctrl+Shift+G` (`F3` / `Shift+F3`) |
 | Bold / Italic / Code | `Cmd+B` / `Cmd+I` / `Cmd+E` | `Ctrl+B` / `Ctrl+I` / `Ctrl+E` |
 | Strikethrough | `Cmd+Shift+X` | `Ctrl+Shift+X` |
 | Undo / Redo | `Cmd+Z` / `Cmd+Shift+Z` | `Ctrl+Z` / `Ctrl+Shift+Z` |

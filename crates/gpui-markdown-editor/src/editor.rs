@@ -5,10 +5,10 @@ use std::rc::Rc;
 use gpui_markdown_core::{BlockKind, EditorState, ProjectedLine};
 
 use crate::actions::{
-    Backspace, Copy, Cut, Delete, DocEnd, DocStart, Down, End, Enter, Home, Indent, KEY_CONTEXT,
-    Left, Outdent, Paste, Redo, Right, SelectAll, SelectDown, SelectEnd, SelectHome, SelectLeft,
-    SelectRight, SelectUp, SelectWordLeft, SelectWordRight, ToggleBold, ToggleCode, ToggleItalic,
-    ToggleStrikethrough, Undo, Up, WordLeft, WordRight,
+    Backspace, Copy, Cut, Delete, DocEnd, DocStart, Down, End, Enter, Find, FindNext, FindPrevious,
+    Home, Indent, KEY_CONTEXT, Left, Outdent, Paste, Redo, Right, SelectAll, SelectDown, SelectEnd,
+    SelectHome, SelectLeft, SelectRight, SelectUp, SelectWordLeft, SelectWordRight, ToggleBold,
+    ToggleCode, ToggleItalic, ToggleStrikethrough, Undo, Up, WordLeft, WordRight,
 };
 use crate::compat::gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, EntityInputHandler, FocusHandle, Focusable,
@@ -73,6 +73,104 @@ pub(crate) struct EditorLayoutSnapshot {
 
 type ChangeCallback = Box<dyn Fn(&str, &mut Window, &mut App)>;
 type LinkClickCallback = Box<dyn Fn(&str, &mut Window, &mut App)>;
+type FindCallback = Box<dyn Fn(&mut Window, &mut App)>;
+
+/// Document search state decoupled from GPUI context for direct unit testing.
+#[derive(Default)]
+pub(crate) struct SearchState {
+    pub query: String,
+    pub case_sensitive: bool,
+    pub matches: Vec<Range<usize>>,
+    pub active_match: Option<usize>,
+}
+
+impl SearchState {
+    pub(crate) fn set_query(
+        &mut self,
+        state: &mut EditorState,
+        query: impl Into<String>,
+        case_sensitive: bool,
+    ) -> (usize, bool) {
+        self.query = query.into();
+        self.case_sensitive = case_sensitive;
+        if self.query.is_empty() {
+            self.matches.clear();
+            self.active_match = None;
+            return (0, false);
+        }
+        self.matches = state.find_matches(&self.query, self.case_sensitive);
+        if self.matches.is_empty() {
+            self.active_match = None;
+            (0, false)
+        } else {
+            let cursor = state.cursor();
+            let idx = self
+                .matches
+                .iter()
+                .position(|r| r.start >= cursor)
+                .unwrap_or(0);
+            let selected = self.select_match(state, idx);
+            (self.matches.len(), selected)
+        }
+    }
+
+    pub(crate) fn clear(&mut self) -> bool {
+        if !self.query.is_empty() || !self.matches.is_empty() {
+            self.query.clear();
+            self.matches.clear();
+            self.active_match = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn next_match(&mut self, state: &mut EditorState) -> Option<usize> {
+        if self.matches.is_empty() {
+            return None;
+        }
+        let next_idx = match self.active_match {
+            Some(i) => (i + 1) % self.matches.len(),
+            None => 0,
+        };
+        self.select_match(state, next_idx);
+        Some(next_idx)
+    }
+
+    pub(crate) fn prev_match(&mut self, state: &mut EditorState) -> Option<usize> {
+        if self.matches.is_empty() {
+            return None;
+        }
+        let prev_idx = match self.active_match {
+            Some(0) | None => self.matches.len() - 1,
+            Some(i) => i - 1,
+        };
+        self.select_match(state, prev_idx);
+        Some(prev_idx)
+    }
+
+    pub(crate) fn select_match(&mut self, state: &mut EditorState, idx: usize) -> bool {
+        if let Some(range) = self.matches.get(idx).cloned() {
+            self.active_match = Some(idx);
+            state.set_selection(range.start, range.end);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn refresh(&mut self, state: &EditorState) {
+        if self.query.is_empty() {
+            self.matches.clear();
+            self.active_match = None;
+            return;
+        }
+        self.matches = state.find_matches(&self.query, self.case_sensitive);
+        self.active_match = self
+            .active_match
+            .and_then(|idx| self.matches.len().checked_sub(1).map(|last| idx.min(last)));
+    }
+}
 
 /// Single-canvas Live Preview (Typora / Obsidian style) Markdown editor entity.
 pub struct MarkdownEditor {
@@ -86,12 +184,10 @@ pub struct MarkdownEditor {
     pub(crate) last_layout: Rc<RefCell<Rc<EditorLayoutSnapshot>>>,
     pub(crate) line_cache: Rc<RefCell<LineShapeCache>>,
     pub(crate) click_anchor: Rc<RefCell<Option<ClickAnchor>>>,
-    pub(crate) search_query: String,
-    pub(crate) search_case_sensitive: bool,
-    pub(crate) search_matches: Vec<Range<usize>>,
-    pub(crate) active_search_match: Option<usize>,
+    pub(crate) search: SearchState,
     on_change: Option<ChangeCallback>,
     on_link_click: Option<LinkClickCallback>,
+    on_find: Option<FindCallback>,
 }
 
 impl MarkdownEditor {
@@ -107,12 +203,10 @@ impl MarkdownEditor {
             last_layout: Rc::new(RefCell::new(Rc::new(EditorLayoutSnapshot::default()))),
             line_cache: Rc::new(RefCell::new(LineShapeCache::default())),
             click_anchor: Rc::new(RefCell::new(None)),
-            search_query: String::new(),
-            search_case_sensitive: false,
-            search_matches: Vec::new(),
-            active_search_match: None,
+            search: SearchState::default(),
             on_change: None,
             on_link_click: None,
+            on_find: None,
         }
     }
 
@@ -138,6 +232,20 @@ impl MarkdownEditor {
 
     pub fn on_link_click(mut self, cb: impl Fn(&str, &mut Window, &mut App) + 'static) -> Self {
         self.on_link_click = Some(Box::new(cb));
+        self
+    }
+
+    /// Register a callback invoked when the [`Find`] action (`Cmd+F` / `Ctrl+F`) is triggered.
+    ///
+    /// Host applications can use this hook to open or focus a search bar styled in their own
+    /// design system and drive [`Self::set_search_query`], [`Self::next_search_match`],
+    /// [`Self::prev_search_match`], and [`Self::clear_search`].
+    ///
+    /// When no `on_find` callback is registered, triggering [`Find`] is a no-op; [`FindNext`]
+    /// (`Cmd+G` / `Ctrl+G` / `F3`) and [`FindPrevious`] (`Cmd+Shift+G` / `Ctrl+Shift+G` /
+    /// `Shift+F3`) still navigate any active search matches set via [`Self::set_search_query`].
+    pub fn on_find(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_find = Some(Box::new(cb));
         self
     }
 
@@ -210,103 +318,56 @@ impl MarkdownEditor {
         case_sensitive: bool,
         cx: &mut Context<Self>,
     ) -> usize {
-        self.search_query = query.into();
-        self.search_case_sensitive = case_sensitive;
-        if self.search_query.is_empty() {
-            self.search_matches.clear();
-            self.active_search_match = None;
-            cx.notify();
-            return 0;
-        }
-        self.search_matches = self
-            .state
-            .find_matches(&self.search_query, self.search_case_sensitive);
-        if self.search_matches.is_empty() {
-            self.active_search_match = None;
-        } else {
-            let cursor = self.state.cursor();
-            let idx = self
-                .search_matches
-                .iter()
-                .position(|r| r.start >= cursor)
-                .unwrap_or(0);
-            self.select_search_match(idx);
+        let (count, selected) = self
+            .search
+            .set_query(&mut self.state, query, case_sensitive);
+        if selected {
+            *self.click_anchor.borrow_mut() = None;
+            self.ensure_cursor_visible();
         }
         cx.notify();
-        self.search_matches.len()
+        count
     }
 
     /// Clear the active search query and all search highlights.
     pub fn clear_search(&mut self, cx: &mut Context<Self>) {
-        if !self.search_query.is_empty() || !self.search_matches.is_empty() {
-            self.search_query.clear();
-            self.search_matches.clear();
-            self.active_search_match = None;
+        if self.search.clear() {
             cx.notify();
         }
     }
 
     pub fn search_query(&self) -> &str {
-        &self.search_query
+        &self.search.query
     }
 
     pub fn search_matches(&self) -> &[Range<usize>] {
-        &self.search_matches
+        &self.search.matches
     }
 
     pub fn active_search_match(&self) -> Option<usize> {
-        self.active_search_match
+        self.search.active_match
     }
 
     /// Jump to the next search match (wrapping around) and return its 0-based index.
     pub fn next_search_match(&mut self, cx: &mut Context<Self>) -> Option<usize> {
-        if self.search_matches.is_empty() {
-            return None;
-        }
-        let next_idx = match self.active_search_match {
-            Some(i) => (i + 1) % self.search_matches.len(),
-            None => 0,
-        };
-        self.select_search_match(next_idx);
+        let next_idx = self.search.next_match(&mut self.state)?;
+        *self.click_anchor.borrow_mut() = None;
+        self.ensure_cursor_visible();
         cx.notify();
         Some(next_idx)
     }
 
     /// Jump to the previous search match (wrapping around) and return its 0-based index.
     pub fn prev_search_match(&mut self, cx: &mut Context<Self>) -> Option<usize> {
-        if self.search_matches.is_empty() {
-            return None;
-        }
-        let prev_idx = match self.active_search_match {
-            Some(0) | None => self.search_matches.len() - 1,
-            Some(i) => i - 1,
-        };
-        self.select_search_match(prev_idx);
+        let prev_idx = self.search.prev_match(&mut self.state)?;
+        *self.click_anchor.borrow_mut() = None;
+        self.ensure_cursor_visible();
         cx.notify();
         Some(prev_idx)
     }
 
-    fn select_search_match(&mut self, idx: usize) {
-        if let Some(range) = self.search_matches.get(idx).cloned() {
-            self.active_search_match = Some(idx);
-            self.state.set_selection(range.start, range.end);
-            *self.click_anchor.borrow_mut() = None;
-            self.ensure_cursor_visible();
-        }
-    }
-
     fn refresh_search_matches(&mut self) {
-        if self.search_query.is_empty() {
-            self.search_matches.clear();
-            self.active_search_match = None;
-            return;
-        }
-        self.search_matches = self
-            .state
-            .find_matches(&self.search_query, self.search_case_sensitive);
-        self.active_search_match = self.active_search_match.and_then(|idx| {
-            (!self.search_matches.is_empty()).then_some(idx.min(self.search_matches.len() - 1))
-        });
+        self.search.refresh(&self.state);
     }
 
     pub fn state(&self) -> &EditorState {
@@ -929,6 +990,25 @@ impl MarkdownEditor {
             cx.notify();
         }
     }
+
+    fn action_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cb) = &self.on_find {
+            cb(window, cx);
+        }
+    }
+
+    fn action_find_next(&mut self, _: &FindNext, _window: &mut Window, cx: &mut Context<Self>) {
+        self.next_search_match(cx);
+    }
+
+    fn action_find_previous(
+        &mut self,
+        _: &FindPrevious,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prev_search_match(cx);
+    }
 }
 
 impl Focusable for MarkdownEditor {
@@ -1112,6 +1192,9 @@ impl Render for MarkdownEditor {
             .on_action(cx.listener(Self::action_toggle_italic))
             .on_action(cx.listener(Self::action_toggle_code))
             .on_action(cx.listener(Self::action_toggle_strikethrough))
+            .on_action(cx.listener(Self::action_find))
+            .on_action(cx.listener(Self::action_find_next))
+            .on_action(cx.listener(Self::action_find_previous))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -1244,5 +1327,74 @@ mod tests {
             compute_vertical_click_shift(px(180.0), px(200.0), px(24.0)),
             px(0.0)
         );
+    }
+
+    #[test]
+    fn find_actions_are_registered_with_expected_names() {
+        use crate::compat::gpui::Action;
+
+        assert_eq!(Find.name(), "markdown_editor::Find");
+        assert_eq!(FindNext.name(), "markdown_editor::FindNext");
+        assert_eq!(FindPrevious.name(), "markdown_editor::FindPrevious");
+    }
+
+    #[test]
+    fn search_next_and_prev_cycle_and_update_selection() {
+        let mut editor_state = EditorState::new("alpha beta alpha gamma alpha");
+        let mut search = SearchState::default();
+
+        // No matches yet: next/prev are no-ops.
+        assert_eq!(search.next_match(&mut editor_state), None);
+        assert_eq!(search.prev_match(&mut editor_state), None);
+
+        // Place cursor after the first "alpha" so initial selection picks match #1.
+        editor_state.set_cursor(6);
+        let (count, selected) = search.set_query(&mut editor_state, "alpha", false);
+        assert_eq!(count, 3);
+        assert!(selected);
+        assert_eq!(search.active_match, Some(1));
+        assert_eq!(editor_state.selected_text(), "alpha");
+        assert_eq!(editor_state.selection().range(), 11..16);
+
+        // FindNext advances to match #2, then wraps to #0.
+        assert_eq!(search.next_match(&mut editor_state), Some(2));
+        assert_eq!(editor_state.selection().range(), 23..28);
+        assert_eq!(search.next_match(&mut editor_state), Some(0));
+        assert_eq!(editor_state.selection().range(), 0..5);
+
+        // FindPrevious wraps from #0 back to #2, then steps to #1.
+        assert_eq!(search.prev_match(&mut editor_state), Some(2));
+        assert_eq!(editor_state.selection().range(), 23..28);
+        assert_eq!(search.prev_match(&mut editor_state), Some(1));
+        assert_eq!(editor_state.selection().range(), 11..16);
+    }
+
+    #[test]
+    fn search_refresh_and_clear_keep_active_match_in_bounds() {
+        let mut editor_state = EditorState::new("foo bar foo baz foo");
+        let mut search = SearchState::default();
+
+        let (count, _) = search.set_query(&mut editor_state, "foo", true);
+        assert_eq!(count, 3);
+        assert_eq!(search.prev_match(&mut editor_state), Some(2));
+
+        // Removing two occurrences clamps active_match to the last remaining match (0).
+        editor_state.set_text("only one foo left");
+        search.refresh(&editor_state);
+        assert_eq!(search.matches.len(), 1);
+        assert_eq!(search.active_match, Some(0));
+
+        // Removing all occurrences clears active_match and makes FindNext/FindPrevious no-ops.
+        editor_state.set_text("no match here");
+        search.refresh(&editor_state);
+        assert!(search.matches.is_empty());
+        assert_eq!(search.active_match, None);
+        assert_eq!(search.next_match(&mut editor_state), None);
+        assert_eq!(search.prev_match(&mut editor_state), None);
+
+        // Clearing resets query and returns true once, then false on repeated clear.
+        assert!(search.clear());
+        assert!(search.query.is_empty());
+        assert!(!search.clear());
     }
 }

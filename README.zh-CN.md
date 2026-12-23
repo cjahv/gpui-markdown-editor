@@ -102,6 +102,10 @@ impl MyView {
                 .on_link_click(|url, _window, _cx| {
                     let _ = url;
                 })
+                .on_find(|_window, _cx| {
+                    // 在宿主应用中打开或聚焦自定义查找栏，并配合
+                    // `set_search_query` / `next_search_match` / `prev_search_match` / `clear_search` 使用。
+                })
         });
         Self { editor }
     }
@@ -117,14 +121,17 @@ impl Render for MyView {
 ### 常用运行时方法
 
 - `editor.read(cx).text()` — 获取当前完整 Markdown 原文
-- `editor.update(cx, |e, cx| e.set_text(md, cx))` — 替换编辑器文本内容
+- `editor.update(cx, |e, cx| e.set_text(md, cx))` — 替换编辑器文本内容（`set_text_preserving_scroll` 可保持当前滚动位置）
 - `editor.update(cx, |e, cx| e.set_theme(MarkdownTheme::dark(), cx))` — 动态切换主题
 - `editor.update(cx, |e, cx| e.set_show_line_numbers(true, cx))` — 切换行号显示
+- `editor.update(cx, |e, cx| e.set_search_query("query", false, cx))` — 高亮全部匹配并跳转到最近命中项（推荐配合 `.on_find(|window, cx| ...)` 注入宿主风格查找条，以及 `next_search_match` / `prev_search_match` / `clear_search`；未注册 `on_find` 时 `Find` 默认为空操作，`FindNext` / `FindPrevious` 仍可跳转已有搜索匹配）
 
 ## 默认快捷键
 
 | 操作 | macOS | Windows / Linux |
 |---|---|---|
+| 查找（触发 `.on_find`） | `Cmd+F` | `Ctrl+F` |
+| 查找下一个 / 上一个 | `Cmd+G` / `Cmd+Shift+G`（`F3` / `Shift+F3`） | `Ctrl+G` / `Ctrl+Shift+G`（`F3` / `Shift+F3`） |
 | 加粗 / 斜体 / 行内代码 | `Cmd+B` / `Cmd+I` / `Cmd+E` | `Ctrl+B` / `Ctrl+I` / `Ctrl+E` |
 | 删除线 | `Cmd+Shift+X` | `Ctrl+Shift+X` |
 | 撤销 / 重做 | `Cmd+Z` / `Cmd+Shift+Z` | `Ctrl+Z` / `Ctrl+Shift+Z` |

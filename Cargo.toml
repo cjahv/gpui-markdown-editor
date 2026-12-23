@@ -7,7 +7,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/cjahv/gpui-markdown-editor"
@@ -22,5 +22,5 @@ gpui_platform = "0.3"
 pulldown-cmark = { version = "0.13", default-features = false }
 ropey = "1.6"
 unicode-segmentation = "1.12"
-gpui-markdown-core = { version = "0.1.1", path = "crates/gpui-markdown-core" }
-gpui-markdown-editor = { version = "0.1.1", path = "crates/gpui-markdown-editor" }
+gpui-markdown-core = { version = "0.1.2", path = "crates/gpui-markdown-core" }
+gpui-markdown-editor = { version = "0.1.2", path = "crates/gpui-markdown-editor" }

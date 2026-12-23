@@ -486,8 +486,8 @@ impl Element for MarkdownEditorElement {
                 sel,
                 focus_handle.is_focused(window),
                 cur_line,
-                editor.search_matches.clone(),
-                editor.active_search_match,
+                editor.search.matches.clone(),
+                editor.search.active_match,
             )
         };
 
