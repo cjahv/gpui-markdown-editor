@@ -8,6 +8,14 @@
 
 面向 [GPUI](https://gpui.rs) 生态的开源内联所见即所得（**Typora / Obsidian Live Preview** 风格）Markdown 编辑与渲染支持库。
 
+<p align="center">
+  <img src="./assets/demo.gif" alt="gpui-markdown-editor 即时预览演示" width="800" />
+</p>
+
+| 亮色主题 | 暗色主题 |
+| :---: | :---: |
+| ![亮色主题](./assets/preview-light.png) | ![暗色主题](./assets/preview-dark.png) |
+
 ## 核心特性
 
 - **单画布内联即时渲染**：实时渲染 H1~H6 标题、**加粗**、*斜体*、~~删除线~~、`行内代码`、链接、无序/有序列表、可点击切换的 GFM 任务列表（`- [ ]` / `- [x]`）、引用块、分割线、GFM 表格与围栏代码块。

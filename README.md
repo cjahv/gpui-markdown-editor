@@ -8,6 +8,14 @@
 
 An inline WYSIWYG (**Typora / Obsidian Live Preview** style) Markdown editor and rendering library for the [GPUI](https://gpui.rs) ecosystem.
 
+<p align="center">
+  <img src="./assets/demo.gif" alt="gpui-markdown-editor Live Preview demo" width="800" />
+</p>
+
+| Light Theme | Dark Theme |
+| :---: | :---: |
+| ![Light Theme](./assets/preview-light.png) | ![Dark Theme](./assets/preview-dark.png) |
+
 ## Features
 
 - **Single-Canvas Live Preview**: Renders headings (`#`–`######`), **bold**, *italic*, ~~strikethrough~~, `inline code`, links, ordered/unordered lists, interactive GFM task lists (`- [ ]` / `- [x]`), blockquotes, horizontal rules, GFM tables, and fenced code blocks inline.
