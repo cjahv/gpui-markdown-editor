@@ -1,0 +1,15 @@
+[package]
+name = "gpui-markdown-core"
+description = "Pure-Rust Live Preview Markdown document engine, rope buffer, and source-to-visual projection for GPUI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+pulldown-cmark.workspace = true
+ropey.workspace = true
+unicode-segmentation.workspace = true
