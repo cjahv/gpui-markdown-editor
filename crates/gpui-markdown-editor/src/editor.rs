@@ -15,7 +15,7 @@ use crate::compat::gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta,
     ScrollEvent, UTF16Selection, Window, WrappedLine, div, prelude::*, px,
 };
-use crate::element::MarkdownEditorElement;
+use crate::element::{LineShapeCache, MarkdownEditorElement};
 use crate::theme::MarkdownTheme;
 
 /// Behavior options for [`MarkdownEditor`].
@@ -44,7 +44,7 @@ pub(crate) struct LaidOutLine {
     pub text_origin: Point<Pixels>,
     pub line_height: Pixels,
     pub wrapped_line: Option<Rc<WrappedLine>>,
-    pub projected: ProjectedLine,
+    pub projected: Rc<ProjectedLine>,
     pub checkbox_bounds: Option<Bounds<Pixels>>,
 }
 
@@ -56,6 +56,7 @@ pub(crate) struct LaidOutLine {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ClickAnchor {
     pub line_index: usize,
+    pub buffer_version: u64,
     pub source_offset: usize,
     pub shift_x: Pixels,
     pub target_y: Pixels,
@@ -81,7 +82,8 @@ pub struct MarkdownEditor {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) scroll_y: Rc<Cell<Pixels>>,
     pub(crate) is_selecting: bool,
-    pub(crate) last_layout: Rc<RefCell<EditorLayoutSnapshot>>,
+    pub(crate) last_layout: Rc<RefCell<Rc<EditorLayoutSnapshot>>>,
+    pub(crate) line_cache: Rc<RefCell<LineShapeCache>>,
     pub(crate) click_anchor: Rc<RefCell<Option<ClickAnchor>>>,
     on_change: Option<ChangeCallback>,
     on_link_click: Option<LinkClickCallback>,
@@ -96,7 +98,8 @@ impl MarkdownEditor {
             focus_handle: cx.focus_handle(),
             scroll_y: Rc::new(Cell::new(px(0.0))),
             is_selecting: false,
-            last_layout: Rc::new(RefCell::new(EditorLayoutSnapshot::default())),
+            last_layout: Rc::new(RefCell::new(Rc::new(EditorLayoutSnapshot::default()))),
+            line_cache: Rc::new(RefCell::new(LineShapeCache::default())),
             click_anchor: Rc::new(RefCell::new(None)),
             on_change: None,
             on_link_click: None,
@@ -131,6 +134,7 @@ impl MarkdownEditor {
         self.state.set_text(text.as_ref());
         self.scroll_y.set(px(0.0));
         *self.click_anchor.borrow_mut() = None;
+        self.line_cache.borrow_mut().clear();
         cx.notify();
     }
 
@@ -206,21 +210,15 @@ impl MarkdownEditor {
             return 0;
         }
 
-        // Find the line whose vertical bounds contain `pos.y`, or nearest top/bottom line.
-        let line = layout
+        // Binary-search by monotonic `block_bounds.origin.y + height` in O(log N).
+        let idx = layout
             .lines
-            .iter()
-            .find(|l| {
-                pos.y >= l.block_bounds.origin.y
-                    && pos.y <= l.block_bounds.origin.y + l.block_bounds.size.height
-            })
-            .unwrap_or_else(|| {
-                if pos.y < layout.lines[0].block_bounds.origin.y {
-                    &layout.lines[0]
-                } else {
-                    layout.lines.last().unwrap()
-                }
-            });
+            .partition_point(|l| l.block_bounds.origin.y + l.block_bounds.size.height < pos.y);
+        let line = if idx < layout.lines.len() {
+            &layout.lines[idx]
+        } else {
+            layout.lines.last().unwrap()
+        };
 
         if let Some(wrapped) = &line.wrapped_line {
             let local = Point::new(
@@ -238,12 +236,14 @@ impl MarkdownEditor {
 
     fn hit_test_checkbox(&self, pos: Point<Pixels>) -> Option<usize> {
         let layout = self.last_layout.borrow();
-        for line in &layout.lines {
-            if let Some(rect) = line.checkbox_bounds
-                && rect.contains(&pos)
-            {
-                return Some(line.line_index);
-            }
+        let idx = layout
+            .lines
+            .partition_point(|l| l.block_bounds.origin.y + l.block_bounds.size.height < pos.y);
+        if let Some(line) = layout.lines.get(idx)
+            && let Some(rect) = line.checkbox_bounds
+            && rect.contains(&pos)
+        {
+            return Some(line.line_index);
         }
         None
     }
@@ -325,6 +325,7 @@ impl MarkdownEditor {
             self.state.set_cursor(resolved_offset);
             *self.click_anchor.borrow_mut() = Some(ClickAnchor {
                 line_index: clicked_line,
+                buffer_version: self.state.buffer().version(),
                 source_offset: resolved_offset,
                 shift_x,
                 target_y,

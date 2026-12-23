@@ -1,7 +1,8 @@
+use std::ops::Range;
 use std::panic::Location;
 use std::rc::Rc;
 
-use gpui_markdown_core::{BlockKind, ProjectedLine};
+use gpui_markdown_core::{BlockKind, LineInfo, ProjectedLine, RevealContext, project_line};
 
 use crate::compat::gpui::{
     App, Bounds, Corners, Edges, Element, ElementId, ElementInputHandler, Entity, Font, FontStyle,
@@ -25,6 +26,7 @@ impl MarkdownEditorElement {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ShapedLineGeometry {
     pub wrapped_line: Option<Rc<WrappedLine>>,
     pub text_x: Pixels,
@@ -34,6 +36,142 @@ pub(crate) struct ShapedLineGeometry {
     pub top_pad: Pixels,
     pub bottom_pad: Pixels,
     pub text_height: Pixels,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LineRevealKey {
+    Inactive,
+    Active {
+        active_inlines: Vec<usize>,
+        ime_rel: Option<Range<usize>>,
+    },
+}
+
+impl LineRevealKey {
+    fn for_line(info: &LineInfo, reveal: &RevealContext) -> Self {
+        let is_active = reveal.intersects(&info.range);
+        let ime_rel = reveal.marked_range.as_ref().and_then(|m| {
+            if m.start < info.range.end && m.end > info.range.start {
+                let s = m.start.saturating_sub(info.range.start);
+                let e = m.end.saturating_sub(info.range.start).min(info.range.len());
+                Some(s..e)
+            } else {
+                None
+            }
+        });
+        if !is_active && ime_rel.is_none() {
+            return Self::Inactive;
+        }
+        let mut active_inlines = Vec::new();
+        for (idx, node) in info.inlines.iter().enumerate() {
+            if reveal.intersects(&node.full_range) || reveal.is_sticky(&node.full_range) {
+                active_inlines.push(idx);
+            }
+        }
+        Self::Active {
+            active_inlines,
+            ime_rel,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct LayoutCacheConfig {
+    canvas_origin_x_bits: u32,
+    canvas_width_bits: u32,
+    gutter_width_bits: u32,
+    theme: MarkdownTheme,
+}
+
+impl LayoutCacheConfig {
+    fn from_layout(bounds: Bounds<Pixels>, gutter_width: Pixels, theme: &MarkdownTheme) -> Self {
+        Self {
+            canvas_origin_x_bits: f32::from(bounds.origin.x).to_bits(),
+            canvas_width_bits: f32::from(bounds.size.width).to_bits(),
+            gutter_width_bits: f32::from(gutter_width).to_bits(),
+            theme: theme.clone(),
+        }
+    }
+
+    fn matches(&self, bounds: Bounds<Pixels>, gutter_width: Pixels, theme: &MarkdownTheme) -> bool {
+        self.canvas_origin_x_bits == f32::from(bounds.origin.x).to_bits()
+            && self.canvas_width_bits == f32::from(bounds.size.width).to_bits()
+            && self.gutter_width_bits == f32::from(gutter_width).to_bits()
+            && self.theme == *theme
+    }
+}
+
+struct CachedShapedLine {
+    reveal_key: LineRevealKey,
+    projected: Rc<ProjectedLine>,
+    geom: ShapedLineGeometry,
+}
+
+/// Per-line projection & text-shaping cache owned by [`MarkdownEditor`].
+///
+/// - Scrolling reuses 100% of cached line projections and shaped `WrappedLine`s (0 `project_line`,
+///   0 `syntect`, 0 CoreText shaping).
+/// - Moving the caret re-shapes at most 2 lines (previous active + new active).
+/// - Single-line edits invalidate only the edited line and shift byte offsets on later lines
+///   in place without cloning `ProjectedLine`.
+#[derive(Default)]
+pub(crate) struct LineShapeCache {
+    buffer_version: u64,
+    config: Option<LayoutCacheConfig>,
+    entries: Vec<Option<CachedShapedLine>>,
+}
+
+impl LineShapeCache {
+    pub(crate) fn clear(&mut self) {
+        self.config = None;
+        self.entries.clear();
+    }
+
+    fn prepare(
+        &mut self,
+        buffer_version: u64,
+        line_count: usize,
+        last_single_line_edit: Option<(u64, usize, isize)>,
+        bounds: Bounds<Pixels>,
+        gutter_width: Pixels,
+        theme: &MarkdownTheme,
+    ) {
+        if !self
+            .config
+            .as_ref()
+            .is_some_and(|c| c.matches(bounds, gutter_width, theme))
+        {
+            self.config = Some(LayoutCacheConfig::from_layout(bounds, gutter_width, theme));
+            self.buffer_version = buffer_version;
+            self.entries.clear();
+            self.entries.resize_with(line_count, || None);
+            return;
+        }
+
+        if self.buffer_version == buffer_version && self.entries.len() == line_count {
+            return;
+        }
+
+        if let Some((edit_ver, edited_line, byte_delta)) = last_single_line_edit
+            && edit_ver == buffer_version
+            && buffer_version == self.buffer_version.wrapping_add(1)
+            && self.entries.len() == line_count
+            && edited_line < line_count
+        {
+            self.entries[edited_line] = None;
+            if byte_delta != 0 {
+                for entry in self.entries[(edited_line + 1)..].iter_mut().flatten() {
+                    Rc::make_mut(&mut entry.projected).shift_offsets(byte_delta);
+                }
+            }
+            self.buffer_version = buffer_version;
+            return;
+        }
+
+        self.buffer_version = buffer_version;
+        self.entries.clear();
+        self.entries.resize_with(line_count, || None);
+    }
 }
 
 pub(crate) fn compute_gutter_width(line_count: usize, show_line_numbers: bool) -> Pixels {
@@ -122,7 +260,7 @@ pub(crate) fn shape_projected_line(
 }
 
 pub(crate) struct PrepaintState {
-    lines: Vec<LaidOutLine>,
+    layout: Rc<EditorLayoutSnapshot>,
     gutter_width: Pixels,
 }
 
@@ -164,30 +302,63 @@ impl Element for MarkdownEditorElement {
         let theme = editor.theme.clone();
         let options = editor.options.clone();
         let scroll_y = editor.scroll_y.get();
-        let projected_lines = editor.state.project_all_lines();
-        let cursor_line = editor.state.buffer().byte_to_line(editor.state.cursor());
+        let buffer = editor.state.buffer();
+        let document = editor.state.document();
+        let reveal = editor.state.reveal_context();
+        let line_count = document.lines.len();
+        let cursor_line = buffer.byte_to_line(editor.state.cursor());
         let last_layout = editor.last_layout.clone();
+        let line_cache_cell = editor.line_cache.clone();
         let click_anchor_cell = editor.click_anchor.clone();
 
-        // Clear stale click anchor if cursor moved to another line via keyboard/edits.
+        // Clear stale click anchor if cursor moved to another line or buffer was edited.
         {
             let mut anchor_guard = click_anchor_cell.borrow_mut();
             if let Some(anchor) = *anchor_guard
-                && anchor.line_index != cursor_line
+                && (anchor.line_index != cursor_line || anchor.buffer_version != buffer.version())
             {
                 *anchor_guard = None;
             }
         }
 
-        let gutter_width = compute_gutter_width(projected_lines.len(), options.show_line_numbers);
+        let gutter_width = compute_gutter_width(line_count, options.show_line_numbers);
         let content_left = bounds.origin.x + gutter_width + theme.padding_x;
 
+        // Release the previous frame's snapshot before `cache.prepare` so cached `Rc<ProjectedLine>`
+        // entries have strong count 1 and `Rc::make_mut` shifts offsets in place without cloning.
+        *last_layout.borrow_mut() = Rc::new(EditorLayoutSnapshot::default());
+
+        let mut cache = line_cache_cell.borrow_mut();
+        cache.prepare(
+            buffer.version(),
+            line_count,
+            editor.state.last_single_line_edit(),
+            bounds,
+            gutter_width,
+            &theme,
+        );
+
         let mut cursor_y = bounds.origin.y + theme.padding_y - scroll_y;
-        let mut laid_out = Vec::with_capacity(projected_lines.len());
+        let mut laid_out = Vec::with_capacity(line_count);
         let text_system = window.text_system().clone();
 
-        for projected in projected_lines {
-            let geom = shape_projected_line(&projected, bounds, gutter_width, &theme, &text_system);
+        for (line_idx, info) in document.lines.iter().enumerate() {
+            let reveal_key = LineRevealKey::for_line(info, &reveal);
+            let (projected, geom) = if let Some(cached) = &cache.entries[line_idx]
+                && cached.reveal_key == reveal_key
+            {
+                (Rc::clone(&cached.projected), cached.geom.clone())
+            } else {
+                let projected = Rc::new(project_line(buffer, info, &reveal));
+                let geom =
+                    shape_projected_line(&projected, bounds, gutter_width, &theme, &text_system);
+                cache.entries[line_idx] = Some(CachedShapedLine {
+                    reveal_key,
+                    projected: Rc::clone(&projected),
+                    geom: geom.clone(),
+                });
+                (projected, geom)
+            };
             let block_top = cursor_y;
 
             // Per-block click pinning:
@@ -263,14 +434,15 @@ impl Element for MarkdownEditorElement {
 
         let content_height = (cursor_y - (bounds.origin.y - scroll_y)) + theme.padding_y;
 
-        *last_layout.borrow_mut() = EditorLayoutSnapshot {
+        let snapshot = Rc::new(EditorLayoutSnapshot {
             canvas_bounds: bounds,
             content_height,
-            lines: laid_out.clone(),
-        };
+            lines: laid_out,
+        });
+        *last_layout.borrow_mut() = Rc::clone(&snapshot);
 
         PrepaintState {
-            lines: laid_out,
+            layout: snapshot,
             gutter_width,
         }
     }
@@ -327,11 +499,15 @@ impl Element for MarkdownEditorElement {
         let sel_range = selection.range();
         let text_system = window.text_system().clone();
 
-        for line in &prepaint.lines {
+        // Jump directly to the first visible line via O(log N) binary search.
+        let first_visible = prepaint.layout.lines.partition_point(|l| {
+            l.block_bounds.origin.y + l.block_bounds.size.height < viewport_top
+        });
+
+        for line in &prepaint.layout.lines[first_visible..] {
             let line_top = line.block_bounds.origin.y;
-            let line_bottom = line_top + line.block_bounds.size.height;
-            if line_bottom < viewport_top || line_top > viewport_bottom {
-                continue;
+            if line_top > viewport_bottom {
+                break;
             }
 
             // 1. Active line highlight.
@@ -882,5 +1058,103 @@ fn paint_line_selection(
             Bounds::new(line.text_origin, size(px(10.0), line.line_height)),
             theme.selection,
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_markdown_core::EditorState;
+
+    use super::*;
+
+    fn dummy_geom() -> ShapedLineGeometry {
+        ShapedLineGeometry {
+            wrapped_line: None,
+            text_x: px(56.0),
+            min_text_x: px(6.0),
+            base_content_x: px(56.0),
+            line_height: px(25.6),
+            top_pad: px(2.0),
+            bottom_pad: px(4.0),
+            text_height: px(25.6),
+        }
+    }
+
+    #[test]
+    fn line_cache_invalidates_on_equal_line_count_set_text() {
+        let mut state = EditorState::new("hello");
+        let theme = MarkdownTheme::light();
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0)));
+        let mut cache = LineShapeCache::default();
+
+        cache.prepare(
+            state.buffer().version(),
+            state.document().lines.len(),
+            state.last_single_line_edit(),
+            bounds,
+            px(0.0),
+            &theme,
+        );
+        cache.entries[0] = Some(CachedShapedLine {
+            reveal_key: LineRevealKey::Inactive,
+            projected: Rc::new(state.project_line(0).unwrap()),
+            geom: dummy_geom(),
+        });
+
+        // Calling set_text with the same line count must invalidate cached rows.
+        state.set_text("# Hi");
+        cache.prepare(
+            state.buffer().version(),
+            state.document().lines.len(),
+            state.last_single_line_edit(),
+            bounds,
+            px(0.0),
+            &theme,
+        );
+        assert!(cache.entries[0].is_none());
+    }
+
+    #[test]
+    fn line_cache_shifts_subsequent_lines_in_place_on_single_line_edit() {
+        let mut state = EditorState::new("line zero\nline one\nline two");
+        let theme = MarkdownTheme::light();
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0)));
+        let mut cache = LineShapeCache::default();
+
+        cache.prepare(
+            state.buffer().version(),
+            state.document().lines.len(),
+            state.last_single_line_edit(),
+            bounds,
+            px(0.0),
+            &theme,
+        );
+        for (i, slot) in cache.entries.iter_mut().enumerate().take(3) {
+            *slot = Some(CachedShapedLine {
+                reveal_key: LineRevealKey::Inactive,
+                projected: Rc::new(state.project_line(i).unwrap()),
+                geom: dummy_geom(),
+            });
+        }
+        let ptr_line2_before = Rc::as_ptr(&cache.entries[2].as_ref().unwrap().projected);
+
+        // Single-line edit on line 1 (+3 bytes): line 0 kept, line 1 invalidated, line 2 shifted in place.
+        let line1_start = state.buffer().line_byte_range(1).start;
+        state.set_cursor(line1_start);
+        state.replace_text_in_range(None, "abc");
+
+        cache.prepare(
+            state.buffer().version(),
+            state.document().lines.len(),
+            state.last_single_line_edit(),
+            bounds,
+            px(0.0),
+            &theme,
+        );
+        assert!(cache.entries[0].is_some());
+        assert!(cache.entries[1].is_none());
+        let line2 = cache.entries[2].as_ref().unwrap();
+        assert_eq!(Rc::as_ptr(&line2.projected), ptr_line2_before);
+        assert_eq!(*line2.projected, state.project_line(2).unwrap());
     }
 }

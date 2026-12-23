@@ -13,6 +13,7 @@ pub struct EditorState {
     document: ParsedDocument,
     sticky_line: Option<usize>,
     sticky_revealed: Vec<Range<usize>>,
+    last_single_line_edit: Option<(u64, usize, isize)>,
 }
 
 impl Default for EditorState {
@@ -32,6 +33,7 @@ impl EditorState {
             document,
             sticky_line: None,
             sticky_revealed: Vec::new(),
+            last_single_line_edit: None,
         };
         state.sync_sticky_revealed();
         state
@@ -46,7 +48,8 @@ impl EditorState {
     }
 
     pub fn set_text(&mut self, text: &str) {
-        self.buffer = TextBuffer::new(text);
+        let next_version = self.buffer.version().wrapping_add(1);
+        self.buffer = TextBuffer::new_with_version(text, next_version);
         self.selection = Selection::caret(0);
         self.marked_range = None;
         self.sticky_revealed.clear();
@@ -69,6 +72,12 @@ impl EditorState {
 
     pub fn document(&self) -> &ParsedDocument {
         &self.document
+    }
+
+    /// If the latest buffer mutation was a single-line incremental edit that preserved line count
+    /// and multi-line block boundaries, returns `(buffer_version, line_index, byte_delta)`.
+    pub fn last_single_line_edit(&self) -> Option<(u64, usize, isize)> {
+        self.last_single_line_edit
     }
 
     pub fn reveal_context(&self) -> RevealContext {
@@ -265,6 +274,11 @@ impl EditorState {
             .unwrap_or_else(|| self.selection.range());
         let start = self.buffer.clamp_to_char_boundary(target.start);
         let end = self.buffer.clamp_to_char_boundary(target.end).max(start);
+        let start_line = self.buffer.byte_to_line(start);
+        let end_line = self.buffer.byte_to_line(end);
+        let single_line =
+            start_line == end_line && !new_text.contains('\n') && !new_text.contains('\r');
+        let byte_delta = new_text.len() as isize - (end - start) as isize;
 
         let before = self.selection;
         let after = Selection::caret(start + new_text.len());
@@ -273,7 +287,15 @@ impl EditorState {
         self.selection = after;
         self.marked_range = None;
         self.sticky_revealed.retain(|r| r.end <= start);
-        self.reparse();
+        if single_line
+            && self
+                .document
+                .apply_single_line_edit(&self.buffer, start_line, byte_delta)
+        {
+            self.last_single_line_edit = Some((self.buffer.version(), start_line, byte_delta));
+        } else {
+            self.reparse();
+        }
         self.sync_sticky_revealed();
     }
 
@@ -291,6 +313,11 @@ impl EditorState {
             .unwrap_or_else(|| self.selection.range());
         let start = self.buffer.clamp_to_char_boundary(target.start);
         let end = self.buffer.clamp_to_char_boundary(target.end).max(start);
+        let start_line = self.buffer.byte_to_line(start);
+        let end_line = self.buffer.byte_to_line(end);
+        let single_line =
+            start_line == end_line && !new_text.contains('\n') && !new_text.contains('\r');
+        let byte_delta = new_text.len() as isize - (end - start) as isize;
 
         let before = self.selection;
         let after_sel = if let Some(rel_u16) = new_selected_range_utf16 {
@@ -311,7 +338,15 @@ impl EditorState {
             self.marked_range = Some(start..(start + new_text.len()));
         }
         self.sticky_revealed.retain(|r| r.end <= start);
-        self.reparse();
+        if single_line
+            && self
+                .document
+                .apply_single_line_edit(&self.buffer, start_line, byte_delta)
+        {
+            self.last_single_line_edit = Some((self.buffer.version(), start_line, byte_delta));
+        } else {
+            self.reparse();
+        }
         self.sync_sticky_revealed();
     }
 
@@ -574,6 +609,7 @@ impl EditorState {
     }
 
     fn reparse(&mut self) {
+        self.last_single_line_edit = None;
         self.document = ParsedDocument::parse(&self.buffer);
     }
 

@@ -232,6 +232,130 @@ impl ParsedDocument {
             lines,
         }
     }
+
+    /// Incrementally update a single edited line when the edit does not add/remove newlines
+    /// and cannot alter multi-line fence or table structure. Returns `true` if the incremental
+    /// update succeeded, or `false` if the caller should fall back to `ParsedDocument::parse`.
+    pub fn apply_single_line_edit(
+        &mut self,
+        buffer: &TextBuffer,
+        line_idx: usize,
+        byte_delta: isize,
+    ) -> bool {
+        if self.lines.len() != buffer.line_count() || line_idx >= self.lines.len() {
+            return false;
+        }
+
+        let new_range = buffer.line_byte_range(line_idx);
+        let new_text = buffer.slice_bytes(new_range.clone());
+
+        let old_block = &self.lines[line_idx].block;
+        match old_block {
+            BlockKind::CodeFenceBody { language } => {
+                // If the edited line could now close the fence, fall back to full reparse.
+                let trimmed = new_text.trim_start_matches(' ');
+                if trimmed.starts_with('`') || trimmed.starts_with('~') {
+                    return false;
+                }
+                let lang = language.clone();
+                self.lines[line_idx] = LineInfo {
+                    line_index: line_idx,
+                    range: new_range,
+                    block: BlockKind::CodeFenceBody { language: lang },
+                    inlines: Vec::new(),
+                };
+            }
+            BlockKind::CodeFenceStart { .. }
+            | BlockKind::CodeFenceEnd
+            | BlockKind::TableRow { .. } => {
+                return false;
+            }
+            _ => {
+                // If this edit might start a fence or interact with a table, fall back.
+                if new_text.contains('|') || parse_opening_fence(&new_text).is_some() {
+                    return false;
+                }
+                if line_idx > 0
+                    && matches!(self.lines[line_idx - 1].block, BlockKind::TableRow { .. })
+                {
+                    return false;
+                }
+                if line_idx + 1 < self.lines.len()
+                    && matches!(self.lines[line_idx + 1].block, BlockKind::TableRow { .. })
+                {
+                    return false;
+                }
+                let (block, inline_content_start) = classify_line(&new_text, new_range.start);
+                let inlines = match inline_content_start {
+                    Some(content_rel_start) if content_rel_start < new_text.len() => parse_inlines(
+                        &new_text[content_rel_start..],
+                        new_range.start + content_rel_start,
+                    ),
+                    _ => Vec::new(),
+                };
+                self.lines[line_idx] = LineInfo {
+                    line_index: line_idx,
+                    range: new_range,
+                    block,
+                    inlines,
+                };
+            }
+        }
+
+        if byte_delta != 0 {
+            for info in &mut self.lines[(line_idx + 1)..] {
+                shift_line_info(info, byte_delta);
+            }
+        }
+        self.version = buffer.version();
+        true
+    }
+}
+
+#[inline]
+fn shift_offset(offset: usize, delta: isize) -> usize {
+    offset.saturating_add_signed(delta)
+}
+
+#[inline]
+fn shift_range(range: &mut Range<usize>, delta: isize) {
+    range.start = shift_offset(range.start, delta);
+    range.end = shift_offset(range.end, delta);
+}
+
+fn shift_line_info(info: &mut LineInfo, delta: isize) {
+    shift_range(&mut info.range, delta);
+    match &mut info.block {
+        BlockKind::Heading { marker_range, .. }
+        | BlockKind::BlockQuote { marker_range, .. }
+        | BlockKind::UnorderedListItem { marker_range, .. }
+        | BlockKind::OrderedListItem { marker_range, .. } => {
+            shift_range(marker_range, delta);
+        }
+        BlockKind::TaskListItem {
+            marker_range,
+            checkbox_char_offset,
+            ..
+        } => {
+            shift_range(marker_range, delta);
+            *checkbox_char_offset = shift_offset(*checkbox_char_offset, delta);
+        }
+        BlockKind::TableRow { cells, .. } => {
+            for cell in cells {
+                shift_range(cell, delta);
+            }
+        }
+        BlockKind::Paragraph
+        | BlockKind::ThematicBreak
+        | BlockKind::CodeFenceStart { .. }
+        | BlockKind::CodeFenceBody { .. }
+        | BlockKind::CodeFenceEnd => {}
+    }
+    for node in &mut info.inlines {
+        shift_range(&mut node.full_range, delta);
+        shift_range(&mut node.open_delim, delta);
+        shift_range(&mut node.close_delim, delta);
+    }
 }
 
 /// Validate a GFM table delimiter row and return its column alignments.
@@ -497,6 +621,18 @@ fn is_thematic_break(line: &str) -> bool {
 
 /// Parse inline Markdown spans from a single line's content slice using `pulldown-cmark`.
 fn parse_inlines(content: &str, base_offset: usize) -> Vec<InlineNode> {
+    // Fast path: skip `pulldown-cmark` completely when no inline delimiter trigger byte exists.
+    // Valid for `Options::ENABLE_STRIKETHROUGH` (Strong/Emphasis/Code/Strikethrough/Link all
+    // require one of `* _ ` ~ [ <`). Update this list if bare-URL autolinks or other GFM inline
+    // options are enabled in the future.
+    if !content
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'*' | b'_' | b'`' | b'~' | b'[' | b'<'))
+    {
+        return Vec::new();
+    }
+
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
 
