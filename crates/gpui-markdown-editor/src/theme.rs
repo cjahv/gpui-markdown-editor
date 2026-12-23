@@ -80,7 +80,7 @@ impl MarkdownTheme {
             base_font_size: px(16.0),
             line_height_multiplier: 1.6,
             heading_scales: [2.0, 1.6, 1.35, 1.18, 1.05, 0.95],
-            padding_x: px(32.0),
+            padding_x: px(56.0),
             padding_y: px(24.0),
         }
     }
@@ -119,7 +119,7 @@ impl MarkdownTheme {
             base_font_size: px(16.0),
             line_height_multiplier: 1.6,
             heading_scales: [2.0, 1.6, 1.35, 1.18, 1.05, 0.95],
-            padding_x: px(32.0),
+            padding_x: px(56.0),
             padding_y: px(24.0),
         }
     }

@@ -12,6 +12,9 @@ pub struct RevealContext {
     pub selection: Range<usize>,
     /// Active IME marked (preedit) byte range in the source buffer, if any.
     pub marked_range: Option<Range<usize>>,
+    /// Inline node `full_range`s on the active line kept revealed so preceding expanded
+    /// elements do not collapse and shift text left when clicking after them.
+    pub sticky_ranges: Vec<Range<usize>>,
 }
 
 impl RevealContext {
@@ -32,6 +35,10 @@ impl RevealContext {
             return true;
         }
         false
+    }
+
+    pub fn is_sticky(&self, range: &Range<usize>) -> bool {
+        self.sticky_ranges.contains(range)
     }
 }
 
@@ -254,7 +261,7 @@ pub fn project_line(buffer: &TextBuffer, info: &LineInfo, reveal: &RevealContext
 
     // 2. Inline syntax nodes.
     for node in &info.inlines {
-        let node_active = reveal.intersects(&node.full_range);
+        let node_active = reveal.intersects(&node.full_range) || reveal.is_sticky(&node.full_range);
         let full_start = node.full_range.start.saturating_sub(base).min(line_len);
         let full_end = node.full_range.end.saturating_sub(base).min(line_len);
         let open_start = node.open_delim.start.saturating_sub(base).min(line_len);

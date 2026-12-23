@@ -6,10 +6,13 @@ use gpui_markdown_core::{BlockKind, ProjectedLine};
 use crate::compat::gpui::{
     App, Bounds, Corners, Edges, Element, ElementId, ElementInputHandler, Entity, Font, FontStyle,
     FontWeight, GlobalElementId, InspectorElementId, LayoutId, PaintQuad, Pixels, SharedString,
-    StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window, fill, point, px, quad,
-    relative, size,
+    StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window, WindowTextSystem,
+    WrappedLine, fill, point, px, quad, relative, size,
 };
-use crate::editor::{EditorLayoutSnapshot, LaidOutLine, MarkdownEditor, is_code_block_line};
+use crate::editor::{
+    EditorLayoutSnapshot, LaidOutLine, MarkdownEditor, compute_vertical_click_shift,
+    is_code_block_line,
+};
 use crate::theme::MarkdownTheme;
 
 pub(crate) struct MarkdownEditorElement {
@@ -19,6 +22,102 @@ pub(crate) struct MarkdownEditorElement {
 impl MarkdownEditorElement {
     pub fn new(editor: Entity<MarkdownEditor>) -> Self {
         Self { editor }
+    }
+}
+
+pub(crate) struct ShapedLineGeometry {
+    pub wrapped_line: Option<Rc<WrappedLine>>,
+    pub text_x: Pixels,
+    pub min_text_x: Pixels,
+    pub base_content_x: Pixels,
+    pub line_height: Pixels,
+    pub top_pad: Pixels,
+    pub bottom_pad: Pixels,
+    pub text_height: Pixels,
+}
+
+pub(crate) fn compute_gutter_width(line_count: usize, show_line_numbers: bool) -> Pixels {
+    if show_line_numbers {
+        let digits = line_count.max(1).to_string().len().max(2);
+        px((digits as f32) * 9.5 + 24.0)
+    } else {
+        px(0.0)
+    }
+}
+
+pub(crate) fn shape_projected_line(
+    projected: &ProjectedLine,
+    bounds: Bounds<Pixels>,
+    gutter_width: Pixels,
+    theme: &MarkdownTheme,
+    text_system: &WindowTextSystem,
+) -> ShapedLineGeometry {
+    let content_left = bounds.origin.x + gutter_width + theme.padding_x;
+    let min_text_x = bounds.origin.x + gutter_width + px(6.0);
+    let available_width = (bounds.size.width - gutter_width - theme.padding_x * 2.0).max(px(80.0));
+
+    let (font_size, top_pad, bottom_pad, folded_indent) = block_metrics(&projected.block, theme);
+    let line_height = font_size * theme.line_height_multiplier;
+    let base_content_x = content_left + folded_indent;
+    let wrap_width = (available_width - folded_indent).max(px(40.0));
+
+    let (wrapped_line, text_height) = if !projected.display_text.is_empty() {
+        let runs = build_text_runs(projected, theme);
+        let shaped = text_system
+            .shape_text(
+                SharedString::from(projected.display_text.clone()),
+                font_size,
+                &runs,
+                Some(wrap_width),
+                None,
+            )
+            .ok()
+            .and_then(|mut lines| {
+                if lines.is_empty() {
+                    None
+                } else {
+                    Some(Rc::new(lines.remove(0)))
+                }
+            });
+        let h = shaped
+            .as_ref()
+            .map(|w| w.size(line_height).height.max(line_height))
+            .unwrap_or(line_height);
+        (shaped, h)
+    } else {
+        // Keep folded block heights aligned with active `line_height` to avoid vertical
+        // jitter when clicking into/out of thematic breaks or code fences.
+        let h = match projected.block {
+            BlockKind::TableRow {
+                is_delimiter: true, ..
+            } if !projected.is_active => px(2.0),
+            _ => line_height,
+        };
+        (None, h)
+    };
+
+    // Hang block-level markers (`# `, `- `, `1. `, `- [ ] `, `> `) into the left margin when
+    // active so block content remains strictly aligned at `base_content_x`.
+    let mut text_x = base_content_x;
+    if projected.is_active
+        && let Some(marker_end) = block_marker_end(&projected.block)
+        && let Some(wrapped) = &wrapped_line
+    {
+        let disp_end = projected.source_to_display(marker_end);
+        if let Some(pos) = wrapped.position_for_index(disp_end, line_height) {
+            text_x = (base_content_x - pos.x).max(min_text_x);
+        }
+    }
+
+    ShapedLineGeometry {
+        wrapped_line,
+        text_x,
+        min_text_x,
+        base_content_x,
+        line_height,
+        top_pad,
+        bottom_pad,
+        text_height,
     }
 }
 
@@ -64,73 +163,75 @@ impl Element for MarkdownEditorElement {
         let editor = self.editor.read(cx);
         let theme = editor.theme.clone();
         let options = editor.options.clone();
-        let scroll_y = editor.scroll_y;
+        let scroll_y = editor.scroll_y.get();
         let projected_lines = editor.state.project_all_lines();
+        let cursor_line = editor.state.buffer().byte_to_line(editor.state.cursor());
         let last_layout = editor.last_layout.clone();
+        let click_anchor_cell = editor.click_anchor.clone();
 
-        let gutter_width = if options.show_line_numbers {
-            let digits = projected_lines.len().max(1).to_string().len().max(2);
-            px((digits as f32) * 9.5 + 24.0)
-        } else {
-            px(0.0)
-        };
+        // Clear stale click anchor if cursor moved to another line via keyboard/edits.
+        {
+            let mut anchor_guard = click_anchor_cell.borrow_mut();
+            if let Some(anchor) = *anchor_guard
+                && anchor.line_index != cursor_line
+            {
+                *anchor_guard = None;
+            }
+        }
 
+        let gutter_width = compute_gutter_width(projected_lines.len(), options.show_line_numbers);
         let content_left = bounds.origin.x + gutter_width + theme.padding_x;
-        let available_width =
-            (bounds.size.width - gutter_width - theme.padding_x * 2.0).max(px(80.0));
 
         let mut cursor_y = bounds.origin.y + theme.padding_y - scroll_y;
         let mut laid_out = Vec::with_capacity(projected_lines.len());
         let text_system = window.text_system().clone();
 
         for projected in projected_lines {
-            let (font_size, top_pad, bottom_pad, left_indent) =
-                block_metrics(&projected.block, projected.is_active, &theme);
-            let line_height = font_size * theme.line_height_multiplier;
-            let text_x = content_left + left_indent;
-            let wrap_width = (available_width - left_indent).max(px(40.0));
-
+            let geom = shape_projected_line(&projected, bounds, gutter_width, &theme, &text_system);
             let block_top = cursor_y;
-            let text_origin = point(text_x, block_top + top_pad);
 
-            let (wrapped_line, text_height) = if !projected.display_text.is_empty() {
-                let runs = build_text_runs(&projected, &theme);
-                let shaped = text_system
-                    .shape_text(
-                        SharedString::from(projected.display_text.clone()),
-                        font_size,
-                        &runs,
-                        Some(wrap_width),
-                        None,
-                    )
-                    .ok()
-                    .and_then(|mut lines| {
-                        if lines.is_empty() {
-                            None
-                        } else {
-                            Some(Rc::new(lines.remove(0)))
-                        }
-                    });
-                let h = shaped
-                    .as_ref()
-                    .map(|w| w.size(line_height).height.max(line_height))
-                    .unwrap_or(line_height);
-                (shaped, h)
-            } else {
-                // Folded thematic break or empty line still takes a clean vertical height.
-                let h = match projected.block {
-                    BlockKind::ThematicBreak => px(22.0),
-                    BlockKind::CodeFenceStart { .. } if !projected.is_active => px(24.0),
-                    BlockKind::CodeFenceEnd if !projected.is_active => px(10.0),
-                    BlockKind::TableRow {
-                        is_delimiter: true, ..
-                    } if !projected.is_active => px(2.0),
-                    _ => line_height,
-                };
-                (None, h)
-            };
+            // Per-block click pinning:
+            // - Horizontal: allow leftward X shift (`shift_x <= 0`, clamped to `min_text_x`) so
+            //   newly revealed inline markers expand leftward without pushing the clicked text
+            //   right; rightward compensation is handled via caret index in `on_mouse_down`.
+            // - Vertical: if a previously active block above collapsed and pulled this block
+            //   upward, add a local top spacer only for this block.
+            let mut local_shift_x = px(0.0);
+            let mut local_shift_y = px(0.0);
+            {
+                let mut anchor_guard = click_anchor_cell.borrow_mut();
+                if let Some(anchor) = anchor_guard.as_mut()
+                    && anchor.line_index == projected.line_index
+                {
+                    local_shift_x = anchor.shift_x.min(px(0.0));
+                    let shift_y = if let Some(resolved) = anchor.resolved_shift_y {
+                        resolved
+                    } else {
+                        let disp_offset = projected.source_to_display(anchor.source_offset);
+                        let caret_rel_y = geom
+                            .wrapped_line
+                            .as_ref()
+                            .and_then(|w| w.position_for_index(disp_offset, geom.line_height))
+                            .map(|p| p.y)
+                            .unwrap_or(px(0.0));
+                        let actual_y =
+                            block_top + geom.top_pad + caret_rel_y + geom.line_height / 2.0;
+                        let computed = compute_vertical_click_shift(
+                            anchor.target_y,
+                            actual_y,
+                            geom.line_height,
+                        );
+                        anchor.resolved_shift_y = Some(computed);
+                        computed
+                    };
+                    local_shift_y = shift_y;
+                }
+            }
 
-            let block_height = top_pad + text_height + bottom_pad;
+            let block_top = block_top + local_shift_y;
+            let text_x = (geom.text_x + local_shift_x).max(geom.min_text_x);
+            let text_origin = point(text_x, block_top + geom.top_pad);
+            let block_height = geom.top_pad + geom.text_height + geom.bottom_pad;
             let block_bounds = Bounds::new(
                 point(bounds.origin.x + gutter_width, block_top),
                 size(bounds.size.width - gutter_width, block_height),
@@ -141,7 +242,7 @@ impl Element for MarkdownEditorElement {
                 BlockKind::TaskListItem { indent, .. } if !projected.is_active => {
                     let box_size = px(15.0);
                     let box_x = content_left + px((indent as f32) * 8.0) + px(2.0);
-                    let box_y = text_origin.y + (line_height - box_size) / 2.0;
+                    let box_y = text_origin.y + (geom.line_height - box_size) / 2.0;
                     Some(Bounds::new(point(box_x, box_y), size(box_size, box_size)))
                 }
                 _ => None,
@@ -151,13 +252,13 @@ impl Element for MarkdownEditorElement {
                 line_index: projected.line_index,
                 block_bounds,
                 text_origin,
-                line_height,
-                wrapped_line,
+                line_height: geom.line_height,
+                wrapped_line: geom.wrapped_line,
                 projected,
                 checkbox_bounds,
             });
 
-            cursor_y += block_height;
+            cursor_y = block_top + block_height;
         }
 
         let content_height = (cursor_y - (bounds.origin.y - scroll_y)) + theme.padding_y;
@@ -397,11 +498,18 @@ impl Element for MarkdownEditorElement {
     }
 }
 
-fn block_metrics(
-    block: &BlockKind,
-    is_active: bool,
-    theme: &MarkdownTheme,
-) -> (Pixels, Pixels, Pixels, Pixels) {
+pub(crate) fn block_marker_end(block: &BlockKind) -> Option<usize> {
+    match block {
+        BlockKind::Heading { marker_range, .. }
+        | BlockKind::BlockQuote { marker_range, .. }
+        | BlockKind::UnorderedListItem { marker_range, .. }
+        | BlockKind::OrderedListItem { marker_range, .. }
+        | BlockKind::TaskListItem { marker_range, .. } => Some(marker_range.end),
+        _ => None,
+    }
+}
+
+fn block_metrics(block: &BlockKind, theme: &MarkdownTheme) -> (Pixels, Pixels, Pixels, Pixels) {
     match block {
         BlockKind::Heading { level, .. } => {
             let font_size = theme.heading_font_size(*level);
@@ -414,27 +522,15 @@ fn block_metrics(
             (theme.base_font_size, px(3.0), px(3.0), indent)
         }
         BlockKind::UnorderedListItem { indent, .. } => {
-            let left = if is_active {
-                px((*indent as f32) * 8.0)
-            } else {
-                px((*indent as f32) * 8.0 + 22.0)
-            };
+            let left = px((*indent as f32) * 8.0 + 22.0);
             (theme.base_font_size, px(2.0), px(2.0), left)
         }
         BlockKind::OrderedListItem { indent, .. } => {
-            let left = if is_active {
-                px((*indent as f32) * 8.0)
-            } else {
-                px((*indent as f32) * 8.0 + 26.0)
-            };
+            let left = px((*indent as f32) * 8.0 + 26.0);
             (theme.base_font_size, px(2.0), px(2.0), left)
         }
         BlockKind::TaskListItem { indent, .. } => {
-            let left = if is_active {
-                px((*indent as f32) * 8.0)
-            } else {
-                px((*indent as f32) * 8.0 + 24.0)
-            };
+            let left = px((*indent as f32) * 8.0 + 24.0);
             (theme.base_font_size, px(2.0), px(2.0), left)
         }
         BlockKind::ThematicBreak => (theme.base_font_size, px(6.0), px(6.0), px(0.0)),
@@ -452,7 +548,7 @@ fn block_metrics(
         }
         BlockKind::TableRow {
             is_delimiter: true, ..
-        } if !is_active => (theme.base_font_size * 0.92, px(0.0), px(0.0), px(0.0)),
+        } => (theme.base_font_size * 0.92, px(0.0), px(0.0), px(0.0)),
         BlockKind::TableRow { .. } => (theme.base_font_size * 0.94, px(5.0), px(5.0), px(8.0)),
         BlockKind::Paragraph => (theme.base_font_size, px(2.0), px(4.0), px(0.0)),
     }
