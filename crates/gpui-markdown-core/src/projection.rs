@@ -147,6 +147,50 @@ impl ProjectedLine {
         }
         None
     }
+
+    /// Shift all document-absolute source byte offsets in this projected line by `delta`.
+    /// Used when an earlier line was edited without changing this line's text or display spans.
+    pub fn shift_offsets(&mut self, delta: isize) {
+        if delta == 0 {
+            return;
+        }
+        let shift = |v: usize| v.saturating_add_signed(delta);
+        self.source_range.start = shift(self.source_range.start);
+        self.source_range.end = shift(self.source_range.end);
+        match &mut self.block {
+            BlockKind::Heading { marker_range, .. }
+            | BlockKind::BlockQuote { marker_range, .. }
+            | BlockKind::UnorderedListItem { marker_range, .. }
+            | BlockKind::OrderedListItem { marker_range, .. } => {
+                marker_range.start = shift(marker_range.start);
+                marker_range.end = shift(marker_range.end);
+            }
+            BlockKind::TaskListItem {
+                marker_range,
+                checkbox_char_offset,
+                ..
+            } => {
+                marker_range.start = shift(marker_range.start);
+                marker_range.end = shift(marker_range.end);
+                *checkbox_char_offset = shift(*checkbox_char_offset);
+            }
+            BlockKind::TableRow { cells, .. } => {
+                for cell in cells {
+                    cell.start = shift(cell.start);
+                    cell.end = shift(cell.end);
+                }
+            }
+            BlockKind::Paragraph
+            | BlockKind::ThematicBreak
+            | BlockKind::CodeFenceStart { .. }
+            | BlockKind::CodeFenceBody { .. }
+            | BlockKind::CodeFenceEnd => {}
+        }
+        for seg in &mut self.segments {
+            seg.source_range.start = shift(seg.source_range.start);
+            seg.source_range.end = shift(seg.source_range.end);
+        }
+    }
 }
 
 /// Project a parsed line into its Live Preview visual representation.
@@ -166,6 +210,56 @@ pub fn project_line(buffer: &TextBuffer, info: &LineInfo, reveal: &RevealContext
             spans: Vec::new(),
             segments: Vec::new(),
         };
+    }
+
+    // Zero-allocation fast path for plain paragraphs and code-block body lines without IME preedit.
+    let has_ime_overlap = reveal
+        .marked_range
+        .as_ref()
+        .is_some_and(|m| m.start < source_range.end && m.end > source_range.start);
+    if !has_ime_overlap {
+        match &info.block {
+            BlockKind::Paragraph if info.inlines.is_empty() => {
+                return ProjectedLine {
+                    line_index: info.line_index,
+                    source_range: source_range.clone(),
+                    block: BlockKind::Paragraph,
+                    is_active,
+                    display_text: line_text,
+                    spans: vec![StyledSpan {
+                        range: 0..line_len,
+                        style: InlineStyle::default(),
+                    }],
+                    segments: vec![ProjectionSegment {
+                        source_range,
+                        display_range: 0..line_len,
+                        hidden: false,
+                    }],
+                };
+            }
+            BlockKind::CodeFenceBody { .. } => {
+                return ProjectedLine {
+                    line_index: info.line_index,
+                    source_range: source_range.clone(),
+                    block: info.block.clone(),
+                    is_active,
+                    display_text: line_text,
+                    spans: vec![StyledSpan {
+                        range: 0..line_len,
+                        style: InlineStyle {
+                            code: true,
+                            ..InlineStyle::default()
+                        },
+                    }],
+                    segments: vec![ProjectionSegment {
+                        source_range,
+                        display_range: 0..line_len,
+                        hidden: false,
+                    }],
+                };
+            }
+            _ => {}
+        }
     }
 
     // Per-byte classification relative to `source_range.start`.

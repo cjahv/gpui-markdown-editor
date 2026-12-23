@@ -1,7 +1,7 @@
 use crate::compat::gpui::{Hsla, Pixels, SharedString, hsla, px, rgb, rgba};
 
 /// Customizable design tokens for [`crate::MarkdownEditor`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MarkdownTheme {
     pub background: Hsla,
     pub text: Hsla,

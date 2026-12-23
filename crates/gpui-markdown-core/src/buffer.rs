@@ -76,11 +76,17 @@ impl Default for TextBuffer {
 
 impl TextBuffer {
     pub fn new(text: &str) -> Self {
+        Self::new_with_version(text, 0)
+    }
+
+    /// Create a new buffer starting at an explicit `version` (used by `EditorState::set_text`
+    /// so downstream version-keyed caches never see a reset to `0`).
+    pub fn new_with_version(text: &str, version: u64) -> Self {
         Self {
             rope: Rope::from_str(text),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            version: 0,
+            version,
         }
     }
 

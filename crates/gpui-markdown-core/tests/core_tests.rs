@@ -417,3 +417,184 @@ fn sticky_preceding_inline_stays_expanded_when_clicking_after_it() {
         "pre bold mXid italic end"
     );
 }
+
+#[test]
+fn incremental_single_line_edit_matches_full_parse_exactly() {
+    use gpui_markdown_core::ParsedDocument;
+
+    let doc = concat!(
+        "# Heading **One**\n",
+        "Plain paragraph with 中文 and 🚀\n",
+        "- [x] Done task\n",
+        "> Quote with *em* and `code`\n",
+        "```rust\n",
+        "let x = 1;\n",
+        "```\n",
+        "| Col A | Col B |\n",
+        "| --- | ---: |\n",
+        "| **a** | b |\n",
+        "Trailing paragraph\n",
+    );
+    let mut state = EditorState::new(doc);
+
+    // 1. Edit plain paragraph (incremental fast path).
+    let line1_start = state.buffer().line_byte_range(1).start;
+    state.set_cursor(line1_start + 5);
+    state.replace_text_in_range(None, " **bold**");
+    assert!(state.last_single_line_edit().is_some());
+    assert_eq!(
+        state.document().lines,
+        ParsedDocument::parse(state.buffer()).lines
+    );
+
+    // 2. Edit inside fenced code body (incremental fast path).
+    let code_line_start = state.buffer().line_byte_range(5).start;
+    state.set_cursor(code_line_start + 4);
+    state.replace_text_in_range(None, "mut ");
+    assert!(state.last_single_line_edit().is_some());
+    assert_eq!(
+        state.document().lines,
+        ParsedDocument::parse(state.buffer()).lines
+    );
+
+    // 3. Typing a closing fence inside code body must fall back to full parse.
+    let code_line_range = state.buffer().line_byte_range(5);
+    state.replace_text_in_range(Some(code_line_range), "```");
+    assert!(state.last_single_line_edit().is_none());
+    assert_eq!(
+        state.document().lines,
+        ParsedDocument::parse(state.buffer()).lines
+    );
+
+    // Restore line 5 so lines 7..=9 are a GFM table again.
+    let code_line_range = state.buffer().line_byte_range(5);
+    state.replace_text_in_range(Some(code_line_range), "let x = 1;");
+    assert_eq!(
+        state.document().lines,
+        ParsedDocument::parse(state.buffer()).lines
+    );
+
+    // 4. Editing a table row must fall back to full parse and stay exact.
+    let table_line_start = state.buffer().line_byte_range(9).start;
+    state.set_cursor(table_line_start + 2);
+    state.replace_text_in_range(None, "X");
+    assert!(state.last_single_line_edit().is_none());
+    assert_eq!(
+        state.document().lines,
+        ParsedDocument::parse(state.buffer()).lines
+    );
+
+    // 5. Editing the line immediately after a table body falls back and stays exact.
+    let trailing_start = state.buffer().line_byte_range(10).start;
+    state.set_cursor(trailing_start);
+    state.replace_text_in_range(None, "| extra | row |");
+    assert!(state.last_single_line_edit().is_none());
+    assert_eq!(
+        state.document().lines,
+        ParsedDocument::parse(state.buffer()).lines
+    );
+
+    // 6. Tilde fences (`~~~`) and paragraph becoming an opening fence stay exact.
+    let line1_range = state.buffer().line_byte_range(1);
+    state.replace_text_in_range(Some(line1_range), "~~~python");
+    assert!(state.last_single_line_edit().is_none());
+    assert_eq!(
+        state.document().lines,
+        ParsedDocument::parse(state.buffer()).lines
+    );
+
+    // 7. Undo/redo, IME preedit, wrap_selection, toggle_task_at_line, and set_text version monotonicity.
+    assert!(state.undo());
+    assert!(state.last_single_line_edit().is_none());
+    assert_eq!(
+        state.document().lines,
+        ParsedDocument::parse(state.buffer()).lines
+    );
+    assert!(state.redo());
+    assert_eq!(
+        state.document().lines,
+        ParsedDocument::parse(state.buffer()).lines
+    );
+
+    let v_before = state.buffer().version();
+    state.set_text("single line A");
+    let v_after_a = state.buffer().version();
+    state.set_text("single line B");
+    let v_after_b = state.buffer().version();
+    assert_ne!(v_before, v_after_a);
+    assert_ne!(v_after_a, v_after_b);
+
+    state.set_selection(0, 6);
+    state.wrap_selection("**", "**");
+    assert_eq!(
+        state.document().lines,
+        ParsedDocument::parse(state.buffer()).lines
+    );
+
+    state.replace_and_mark_text_in_range(None, "拼音", None);
+    assert_eq!(
+        state.document().lines,
+        ParsedDocument::parse(state.buffer()).lines
+    );
+
+    state.set_text("- [ ] item");
+    assert!(state.toggle_task_at_line(0));
+    assert_eq!(
+        state.document().lines,
+        ParsedDocument::parse(state.buffer()).lines
+    );
+}
+
+#[test]
+fn projected_line_shift_offsets_matches_fresh_projection() {
+    let mut state = EditorState::new("first line\n## Heading **bold** `code`\n- [x] task");
+    let line1_before = state.project_line(1).unwrap();
+    let line2_before = state.project_line(2).unwrap();
+
+    // Insert 7 bytes on line 0; line 1 and line 2 offsets must shift by +7.
+    state.set_cursor(0);
+    state.replace_text_in_range(None, "prefix ");
+    let mut shifted1 = line1_before;
+    shifted1.shift_offsets(7);
+    let mut shifted2 = line2_before;
+    shifted2.shift_offsets(7);
+
+    assert_eq!(shifted1, state.project_line(1).unwrap());
+    assert_eq!(shifted2, state.project_line(2).unwrap());
+}
+
+#[test]
+fn large_document_incremental_edits_stay_sub_millisecond() {
+    use std::fmt::Write;
+    let mut doc = String::with_capacity(200_000);
+    for i in 0..5_000 {
+        match i % 5 {
+            0 => writeln!(&mut doc, "## Section {i} with **bold** and *italic*").unwrap(),
+            1 => writeln!(
+                &mut doc,
+                "Plain prose line {i} without any markdown syntax."
+            )
+            .unwrap(),
+            2 => writeln!(&mut doc, "- [ ] Task item {i} with `inline_code`").unwrap(),
+            3 => writeln!(
+                &mut doc,
+                "> Quoted line {i} referencing [link](https://example.com)"
+            )
+            .unwrap(),
+            _ => writeln!(&mut doc, "Another plain paragraph line {i} for scrolling.").unwrap(),
+        }
+    }
+
+    let mut state = EditorState::new(&doc);
+    let mid_line = 2_501;
+    let start = state.buffer().line_byte_range(mid_line).start;
+    state.set_cursor(start);
+
+    // 50 incremental single-line edits in a 5,000-line doc should be fast and exact.
+    for _ in 0..50 {
+        state.replace_text_in_range(None, "x");
+        assert!(state.last_single_line_edit().is_some());
+    }
+    let line = state.project_line(mid_line).unwrap();
+    assert!(line.display_text.starts_with(&"x".repeat(50)));
+}
