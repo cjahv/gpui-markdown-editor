@@ -348,3 +348,72 @@ fn delete_across_emoji_and_cjk_boundaries() {
     assert!(state.backspace());
     assert_eq!(state.text(), "🚀");
 }
+
+#[test]
+fn sticky_preceding_inline_stays_expanded_when_clicking_after_it() {
+    let mut state = EditorState::new("pre **bold** mid *italic* end\nnext line");
+    let next_line = state.buffer().line_byte_range(1).start;
+
+    // Start on line 1 so line 0 is folded.
+    state.set_cursor(next_line);
+    assert_eq!(
+        state.project_line(0).unwrap().display_text,
+        "pre bold mid italic end"
+    );
+
+    // Click inside **bold** -> expands **bold** only.
+    let in_bold = "pre **bo".len();
+    state.set_cursor(in_bold);
+    assert_eq!(
+        state.project_line(0).unwrap().display_text,
+        "pre **bold** mid italic end"
+    );
+
+    // Click after **bold** inside *italic* -> **bold** stays expanded, *italic* also expands.
+    let in_italic = "pre **bold** mid *it".len();
+    state.set_cursor(in_italic);
+    assert_eq!(
+        state.project_line(0).unwrap().display_text,
+        "pre **bold** mid *italic* end"
+    );
+
+    // Click on trailing plain text -> both preceding expanded elements remain expanded.
+    let in_end = "pre **bold** mid *italic* e".len();
+    state.set_cursor(in_end);
+    assert_eq!(
+        state.project_line(0).unwrap().display_text,
+        "pre **bold** mid *italic* end"
+    );
+
+    // Click between **bold** and *italic* -> **bold** stays expanded, *italic* collapses.
+    let in_mid = "pre **bold** m".len();
+    state.set_cursor(in_mid);
+    assert_eq!(
+        state.project_line(0).unwrap().display_text,
+        "pre **bold** mid italic end"
+    );
+
+    // Click before **bold** -> **bold** collapses too.
+    state.set_cursor(1);
+    assert_eq!(
+        state.project_line(0).unwrap().display_text,
+        "pre bold mid italic end"
+    );
+
+    // Expand **bold** again, edit after it -> **bold** stays expanded.
+    state.set_cursor(in_bold);
+    state.set_cursor(in_mid);
+    state.replace_text_in_range(None, "X");
+    assert_eq!(
+        state.project_line(0).unwrap().display_text,
+        "pre **bold** mXid italic end"
+    );
+
+    // Move to another line -> all sticky spans on line 0 collapse.
+    let next_line = state.buffer().line_byte_range(1).start;
+    state.set_cursor(next_line);
+    assert_eq!(
+        state.project_line(0).unwrap().display_text,
+        "pre bold mXid italic end"
+    );
+}

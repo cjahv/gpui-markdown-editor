@@ -11,6 +11,8 @@ pub struct EditorState {
     selection: Selection,
     marked_range: Option<Range<usize>>,
     document: ParsedDocument,
+    sticky_line: Option<usize>,
+    sticky_revealed: Vec<Range<usize>>,
 }
 
 impl Default for EditorState {
@@ -23,12 +25,16 @@ impl EditorState {
     pub fn new(text: &str) -> Self {
         let buffer = TextBuffer::new(text);
         let document = ParsedDocument::parse(&buffer);
-        Self {
+        let mut state = Self {
             buffer,
             selection: Selection::caret(0),
             marked_range: None,
             document,
-        }
+            sticky_line: None,
+            sticky_revealed: Vec::new(),
+        };
+        state.sync_sticky_revealed();
+        state
     }
 
     pub fn buffer(&self) -> &TextBuffer {
@@ -43,7 +49,10 @@ impl EditorState {
         self.buffer = TextBuffer::new(text);
         self.selection = Selection::caret(0);
         self.marked_range = None;
+        self.sticky_revealed.clear();
+        self.sticky_line = None;
         self.reparse();
+        self.sync_sticky_revealed();
     }
 
     pub fn selection(&self) -> Selection {
@@ -67,6 +76,7 @@ impl EditorState {
             cursor: self.selection.head,
             selection: self.selection.range(),
             marked_range: self.marked_range.clone(),
+            sticky_ranges: self.sticky_revealed.clone(),
         }
     }
 
@@ -91,21 +101,25 @@ impl EditorState {
     pub fn set_cursor(&mut self, byte_offset: usize) {
         let clamped = self.buffer.clamp_to_char_boundary(byte_offset);
         self.selection = Selection::caret(clamped);
+        self.sync_sticky_revealed();
     }
 
     pub fn set_selection(&mut self, anchor: usize, head: usize) {
         let anchor = self.buffer.clamp_to_char_boundary(anchor);
         let head = self.buffer.clamp_to_char_boundary(head);
         self.selection = Selection::new(anchor, head);
+        self.sync_sticky_revealed();
     }
 
     pub fn select_to(&mut self, head: usize) {
         let head = self.buffer.clamp_to_char_boundary(head);
         self.selection.head = head;
+        self.sync_sticky_revealed();
     }
 
     pub fn select_all(&mut self) {
         self.selection = Selection::new(0, self.buffer.len_bytes());
+        self.sync_sticky_revealed();
     }
 
     pub fn move_left(&mut self, extend: bool) {
@@ -258,7 +272,9 @@ impl EditorState {
             .apply_edit(start..end, new_text, before, after, true);
         self.selection = after;
         self.marked_range = None;
+        self.sticky_revealed.retain(|r| r.end <= start);
         self.reparse();
+        self.sync_sticky_revealed();
     }
 
     /// IME preedit update: replaces `range` (or current marked/selected range) with `new_text`,
@@ -294,11 +310,14 @@ impl EditorState {
         } else {
             self.marked_range = Some(start..(start + new_text.len()));
         }
+        self.sticky_revealed.retain(|r| r.end <= start);
         self.reparse();
+        self.sync_sticky_revealed();
     }
 
     pub fn unmark_text(&mut self) {
         self.marked_range = None;
+        self.sync_sticky_revealed();
     }
 
     pub fn backspace(&mut self) -> bool {
@@ -404,10 +423,13 @@ impl EditorState {
         let new_anchor = range.start + left.len();
         let new_head = new_anchor + inner.len();
         let after = Selection::new(new_anchor, new_head);
+        let start = range.start;
         self.buffer.apply_edit(range, &wrapped, before, after, true);
         self.selection = after;
         self.marked_range = None;
+        self.sticky_revealed.retain(|r| r.end <= start);
         self.reparse();
+        self.sync_sticky_revealed();
     }
 
     /// Indent every line touched by the caret/selection by two spaces as a single undo step.
@@ -492,7 +514,9 @@ impl EditorState {
             .apply_edit(block_start..block_end, &new_text, before, after, true);
         self.selection = after;
         self.marked_range = None;
+        self.sticky_revealed.clear();
         self.reparse();
+        self.sync_sticky_revealed();
         true
     }
 
@@ -519,6 +543,7 @@ impl EditorState {
             true,
         );
         self.reparse();
+        self.sync_sticky_revealed();
         true
     }
 
@@ -526,7 +551,9 @@ impl EditorState {
         if let Some(sel) = self.buffer.undo() {
             self.selection = sel;
             self.marked_range = None;
+            self.sticky_revealed.clear();
             self.reparse();
+            self.sync_sticky_revealed();
             true
         } else {
             false
@@ -537,7 +564,9 @@ impl EditorState {
         if let Some(sel) = self.buffer.redo() {
             self.selection = sel;
             self.marked_range = None;
+            self.sticky_revealed.clear();
             self.reparse();
+            self.sync_sticky_revealed();
             true
         } else {
             false
@@ -546,6 +575,40 @@ impl EditorState {
 
     fn reparse(&mut self) {
         self.document = ParsedDocument::parse(&self.buffer);
+    }
+
+    fn sync_sticky_revealed(&mut self) {
+        let cur_line = self.buffer.byte_to_line(self.selection.head);
+        if self.sticky_line != Some(cur_line) {
+            self.sticky_revealed.clear();
+            self.sticky_line = Some(cur_line);
+        }
+
+        let sel_start = self.selection.start();
+        let reveal = RevealContext {
+            cursor: self.selection.head,
+            selection: self.selection.range(),
+            marked_range: self.marked_range.clone(),
+            sticky_ranges: Vec::new(),
+        };
+
+        let Some(info) = self.document.lines.get(cur_line) else {
+            self.sticky_revealed.clear();
+            return;
+        };
+
+        self.sticky_revealed.retain(|r| {
+            (r.end <= sel_start || reveal.intersects(r))
+                && info.inlines.iter().any(|n| n.full_range == *r)
+        });
+
+        for node in &info.inlines {
+            if reveal.intersects(&node.full_range)
+                && !self.sticky_revealed.contains(&node.full_range)
+            {
+                self.sticky_revealed.push(node.full_range.clone());
+            }
+        }
     }
 }
 
