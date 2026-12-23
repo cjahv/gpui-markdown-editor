@@ -4,29 +4,75 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  core:
-    name: Core Engine & Formatting
+  workspace-linux:
+    name: Full Workspace & Feature Matrix (Ubuntu)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Install Linux GPUI system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libasound2-dev \
+            libvulkan-dev
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-workspace
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Clippy workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test workspace (with syntax-highlight via desktop-demo)
+        run: cargo test --workspace
+      - name: Test editor (default features)
+        run: cargo test -p gpui-markdown-editor
+      - name: Build desktop-demo
+        run: cargo build -p desktop-demo
+      - name: Rustdoc workspace
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+
+  core-windows:
+    name: Core Engine (Windows)
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy (gpui-markdown-core)
         run: cargo clippy -p gpui-markdown-core --all-targets -- -D warnings
       - name: Test (gpui-markdown-core)
         run: cargo test -p gpui-markdown-core
 
   workspace-macos:
-    name: Workspace Check (macOS)
+    name: Full Workspace (macOS)
+    if: github.event_name != 'pull_request'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -34,7 +80,13 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Check workspace
-        run: cargo check --workspace
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy workspace
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: Test editor (default features)
+        run: cargo test -p gpui-markdown-editor
+      - name: Build desktop-demo
+        run: cargo build -p desktop-demo

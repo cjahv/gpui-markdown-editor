@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -48,6 +48,20 @@ pub(crate) struct LaidOutLine {
     pub checkbox_bounds: Option<Bounds<Pixels>>,
 }
 
+/// Per-block click-pinning state:
+/// - `shift_x` (`<= 0`): leftward X expansion into the left margin when newly revealed syntax
+///   markers would otherwise push the clicked character right. Rightward compensation is never
+///   done via X shift; `resolve_click_index` adjusts the caret index instead.
+/// - `resolved_shift_y`: local vertical top-spacer when a previously active block above collapses.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ClickAnchor {
+    pub line_index: usize,
+    pub source_offset: usize,
+    pub shift_x: Pixels,
+    pub target_y: Pixels,
+    pub resolved_shift_y: Option<Pixels>,
+}
+
 /// Geometry snapshot produced during prepaint and shared with mouse/IME handlers.
 #[derive(Default)]
 pub(crate) struct EditorLayoutSnapshot {
@@ -65,9 +79,10 @@ pub struct MarkdownEditor {
     pub(crate) theme: MarkdownTheme,
     pub(crate) options: EditorOptions,
     pub(crate) focus_handle: FocusHandle,
-    pub(crate) scroll_y: Pixels,
+    pub(crate) scroll_y: Rc<Cell<Pixels>>,
     pub(crate) is_selecting: bool,
     pub(crate) last_layout: Rc<RefCell<EditorLayoutSnapshot>>,
+    pub(crate) click_anchor: Rc<RefCell<Option<ClickAnchor>>>,
     on_change: Option<ChangeCallback>,
     on_link_click: Option<LinkClickCallback>,
 }
@@ -79,9 +94,10 @@ impl MarkdownEditor {
             theme: MarkdownTheme::light(),
             options: EditorOptions::default(),
             focus_handle: cx.focus_handle(),
-            scroll_y: px(0.0),
+            scroll_y: Rc::new(Cell::new(px(0.0))),
             is_selecting: false,
             last_layout: Rc::new(RefCell::new(EditorLayoutSnapshot::default())),
+            click_anchor: Rc::new(RefCell::new(None)),
             on_change: None,
             on_link_click: None,
         }
@@ -113,7 +129,8 @@ impl MarkdownEditor {
 
     pub fn set_text(&mut self, text: impl AsRef<str>, cx: &mut Context<Self>) {
         self.state.set_text(text.as_ref());
-        self.scroll_y = px(0.0);
+        self.scroll_y.set(px(0.0));
+        *self.click_anchor.borrow_mut() = None;
         cx.notify();
     }
 
@@ -161,12 +178,25 @@ impl MarkdownEditor {
         let bottom_rel = top_rel + line.block_bounds.size.height;
         let margin = px(28.0);
 
+        let cur_scroll = self.scroll_y.get();
         if top_rel < margin {
-            self.scroll_y = (self.scroll_y + top_rel - margin).max(px(0.0));
+            self.scroll_y
+                .set((cur_scroll + top_rel - margin).max(px(0.0)));
         } else if bottom_rel > viewport_h - margin {
             let max_scroll = (layout.content_height - viewport_h).max(px(0.0));
-            self.scroll_y =
-                (self.scroll_y + (bottom_rel - (viewport_h - margin))).clamp(px(0.0), max_scroll);
+            self.scroll_y.set(
+                (cur_scroll + (bottom_rel - (viewport_h - margin))).clamp(px(0.0), max_scroll),
+            );
+        }
+    }
+
+    fn clear_click_anchor_if_line_changed(&self) {
+        let cur_line = self.state.buffer().byte_to_line(self.state.cursor());
+        let mut anchor = self.click_anchor.borrow_mut();
+        if let Some(a) = *anchor
+            && a.line_index != cur_line
+        {
+            *anchor = None;
         }
     }
 
@@ -255,10 +285,185 @@ impl MarkdownEditor {
         self.is_selecting = true;
         if event.modifiers.shift {
             self.state.select_to(offset);
+            self.clear_click_anchor_if_line_changed();
         } else {
+            let clicked_line = self.state.buffer().byte_to_line(offset);
+            let (pre_was_active, pre_local_y, target_x, target_y, canvas_bounds) = {
+                let layout = self.last_layout.borrow();
+                let bounds = layout.canvas_bounds;
+                if let Some(l) = layout.lines.get(clicked_line) {
+                    let disp = l.projected.source_to_display(offset);
+                    let rel = l
+                        .wrapped_line
+                        .as_ref()
+                        .and_then(|w| w.position_for_index(disp, l.line_height))
+                        .unwrap_or_else(|| Point::new(px(0.0), px(0.0)));
+                    let local_y = (event.position.y - l.text_origin.y).max(px(0.0));
+                    (
+                        l.projected.is_active,
+                        local_y,
+                        l.text_origin.x + rel.x,
+                        l.text_origin.y + rel.y + l.line_height / 2.0,
+                        bounds,
+                    )
+                } else {
+                    (false, px(0.0), event.position.x, event.position.y, bounds)
+                }
+            };
+
             self.state.set_cursor(offset);
+            let (resolved_offset, shift_x) = self.resolve_click_position(
+                clicked_line,
+                offset,
+                event.position.x,
+                target_x,
+                pre_local_y,
+                pre_was_active,
+                canvas_bounds,
+                window,
+            );
+            self.state.set_cursor(resolved_offset);
+            *self.click_anchor.borrow_mut() = Some(ClickAnchor {
+                line_index: clicked_line,
+                source_offset: resolved_offset,
+                shift_x,
+                target_y,
+                resolved_shift_y: None,
+            });
         }
         cx.notify();
+    }
+
+    /// Resolve horizontal click pinning for the active block:
+    /// - Leftward expansion (`delta_x < 0`, e.g. newly revealed inline delimiters pushing the
+    ///   clicked character right): compensate with a per-block leftward X shift (`shift_x <= 0`,
+    ///   clamped to `min_text_x`). If the left margin saturates, absorb any remainder via index.
+    /// - Rightward movement (`delta_x > 0`): never shift the block right; compensate by converging
+    ///   the caret's source byte index to the character directly under `click_x`.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_click_position(
+        &mut self,
+        line_idx: usize,
+        initial_offset: usize,
+        click_x: Pixels,
+        target_x: Pixels,
+        local_y: Pixels,
+        pre_was_active: bool,
+        canvas_bounds: Bounds<Pixels>,
+        window: &Window,
+    ) -> (usize, Pixels) {
+        if canvas_bounds.size.width <= px(0.0) {
+            return (initial_offset, px(0.0));
+        }
+        let gutter_width = crate::element::compute_gutter_width(
+            self.state.buffer().line_count(),
+            self.options.show_line_numbers,
+        );
+        let text_system = window.text_system().clone();
+
+        let Some(initial_proj) = self.state.project_line(line_idx) else {
+            return (initial_offset, px(0.0));
+        };
+        let initial_geom = crate::element::shape_projected_line(
+            &initial_proj,
+            canvas_bounds,
+            gutter_width,
+            &self.theme,
+            &text_system,
+        );
+        let post_disp = initial_proj.source_to_display(initial_offset);
+        let post_rel_x = initial_geom
+            .wrapped_line
+            .as_ref()
+            .and_then(|w| w.position_for_index(post_disp, initial_geom.line_height))
+            .map(|p| p.x)
+            .unwrap_or(px(0.0));
+        let natural_x = initial_geom.text_x + post_rel_x;
+        let comp = compute_horizontal_click_compensation(
+            target_x,
+            natural_x,
+            initial_geom.text_x,
+            initial_geom.min_text_x,
+        );
+        if comp.needs_index_resolve {
+            let resolved = self.resolve_click_index(
+                line_idx,
+                initial_offset,
+                click_x,
+                local_y,
+                comp.shift_x,
+                pre_was_active,
+                canvas_bounds,
+                gutter_width,
+                &text_system,
+            );
+            (resolved, comp.shift_x)
+        } else {
+            (initial_offset, comp.shift_x)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_click_index(
+        &mut self,
+        line_idx: usize,
+        initial_offset: usize,
+        click_x: Pixels,
+        local_y: Pixels,
+        shift_x: Pixels,
+        pre_was_active: bool,
+        canvas_bounds: Bounds<Pixels>,
+        gutter_width: Pixels,
+        text_system: &crate::compat::gpui::WindowTextSystem,
+    ) -> usize {
+        let mut current_offset = initial_offset;
+        let mut seen = [usize::MAX; 4];
+        seen[0] = initial_offset;
+
+        for step in 1..seen.len() {
+            let Some(proj) = self.state.project_line(line_idx) else {
+                break;
+            };
+            let geom = crate::element::shape_projected_line(
+                &proj,
+                canvas_bounds,
+                gutter_width,
+                &self.theme,
+                text_system,
+            );
+            // Clicking in the left margin / indentation area on a previously folded line keeps
+            // the caret at the content start rather than jumping into the hanging block marker.
+            if !pre_was_active && click_x < geom.base_content_x {
+                break;
+            }
+            let Some(wrapped) = &geom.wrapped_line else {
+                break;
+            };
+            let effective_text_x = (geom.text_x + shift_x).max(geom.min_text_x);
+            let local = Point::new((click_x - effective_text_x).max(px(0.0)), local_y);
+            let disp_idx = match wrapped.closest_index_for_position(local, geom.line_height) {
+                Ok(i) | Err(i) => i,
+            };
+            let next_offset = proj.display_to_source(disp_idx);
+            if next_offset == current_offset {
+                break;
+            }
+
+            // Detect 2-cycles on delimiter boundaries so we never oscillate.
+            if seen[..step].contains(&next_offset) {
+                break;
+            }
+            seen[step] = next_offset;
+
+            self.state.set_cursor(next_offset);
+            let next_display = self.state.project_line(line_idx).map(|p| p.display_text);
+            current_offset = next_offset;
+            if next_display.as_deref() == Some(proj.display_text.as_str()) {
+                break;
+            }
+        }
+
+        current_offset
     }
 
     fn on_mouse_move(
@@ -293,7 +498,9 @@ impl MarkdownEditor {
             (layout.content_height, layout.canvas_bounds.size.height)
         };
         let max_scroll = (content_h - viewport_h).max(px(0.0));
-        self.scroll_y = (self.scroll_y - delta_y).clamp(px(0.0), max_scroll);
+        self.scroll_y
+            .set((self.scroll_y.get() - delta_y).clamp(px(0.0), max_scroll));
+        *self.click_anchor.borrow_mut() = None;
         cx.notify();
     }
 
@@ -458,7 +665,8 @@ impl MarkdownEditor {
 
     fn action_doc_start(&mut self, _: &DocStart, _window: &mut Window, cx: &mut Context<Self>) {
         self.state.move_doc_start(false);
-        self.scroll_y = px(0.0);
+        self.scroll_y.set(px(0.0));
+        *self.click_anchor.borrow_mut() = None;
         cx.notify();
     }
 
@@ -765,4 +973,121 @@ pub(crate) fn is_code_block_line(block: &BlockKind) -> bool {
             | BlockKind::CodeFenceBody { .. }
             | BlockKind::CodeFenceEnd
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct HorizontalClickCompensation {
+    pub shift_x: Pixels,
+    pub needs_index_resolve: bool,
+}
+
+/// Compute horizontal click compensation for the active block:
+/// - Leftward expansion (`delta_x < -0.5`): shift left up to `min_text_x`; only invoke index
+///   resolution when the left margin saturates.
+/// - Rightward compensation (`delta_x > 0.5`): keep `shift_x = 0` and resolve via caret index.
+pub(crate) fn compute_horizontal_click_compensation(
+    target_x: Pixels,
+    natural_x: Pixels,
+    text_x: Pixels,
+    min_text_x: Pixels,
+) -> HorizontalClickCompensation {
+    let delta_x = target_x - natural_x;
+    if delta_x < px(-0.5) {
+        let max_left_shift = (text_x - min_text_x).max(px(0.0));
+        let shift_x = delta_x.max(-max_left_shift);
+        let saturated = delta_x < -max_left_shift - px(0.5);
+        return HorizontalClickCompensation {
+            shift_x,
+            needs_index_resolve: saturated,
+        };
+    }
+    if delta_x > px(0.5) {
+        return HorizontalClickCompensation {
+            shift_x: px(0.0),
+            needs_index_resolve: true,
+        };
+    }
+    HorizontalClickCompensation {
+        shift_x: px(0.0),
+        needs_index_resolve: false,
+    }
+}
+
+/// Compute per-block vertical top-spacer when a previously active block above collapses.
+/// Only inserts downward padding (never negative) and caps at 3 line heights.
+pub(crate) fn compute_vertical_click_shift(
+    target_y: Pixels,
+    actual_y: Pixels,
+    line_height: Pixels,
+) -> Pixels {
+    let delta_y = target_y - actual_y;
+    if delta_y > px(0.5) {
+        delta_y.min(line_height * 3.0)
+    } else {
+        px(0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leftward_expansion_uses_x_shift_within_margin() {
+        let comp = compute_horizontal_click_compensation(
+            px(100.0), // pre-click char X
+            px(114.0), // post-click char X pushed right by `**`
+            px(56.0),  // natural text_x
+            px(6.0),   // min_text_x (50px margin available)
+        );
+        assert_eq!(comp.shift_x, px(-14.0));
+        assert!(!comp.needs_index_resolve);
+    }
+
+    #[test]
+    fn leftward_expansion_clamps_to_min_text_x_and_absorbs_remainder_via_index() {
+        let comp = compute_horizontal_click_compensation(
+            px(100.0),
+            px(170.0), // 70px wider than 50px margin
+            px(56.0),
+            px(6.0),
+        );
+        assert_eq!(comp.shift_x, px(-50.0));
+        assert!(comp.needs_index_resolve);
+    }
+
+    #[test]
+    fn rightward_compensation_never_shifts_x_and_uses_index() {
+        let comp = compute_horizontal_click_compensation(
+            px(120.0),
+            px(100.0), // natural_x moved left; would require +20px rightward shift
+            px(56.0),
+            px(6.0),
+        );
+        assert_eq!(comp.shift_x, px(0.0));
+        assert!(comp.needs_index_resolve);
+    }
+
+    #[test]
+    fn subpixel_delta_requires_neither_shift_nor_index_change() {
+        let comp = compute_horizontal_click_compensation(px(100.0), px(100.2), px(56.0), px(6.0));
+        assert_eq!(comp.shift_x, px(0.0));
+        assert!(!comp.needs_index_resolve);
+    }
+
+    #[test]
+    fn vertical_shift_pins_downward_and_clamps_to_three_lines() {
+        assert_eq!(
+            compute_vertical_click_shift(px(200.0), px(180.0), px(24.0)),
+            px(20.0)
+        );
+        assert_eq!(
+            compute_vertical_click_shift(px(200.0), px(100.0), px(24.0)),
+            px(72.0)
+        );
+        assert_eq!(
+            compute_vertical_click_shift(px(180.0), px(200.0), px(24.0)),
+            px(0.0)
+        );
+    }
 }
