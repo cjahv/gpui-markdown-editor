@@ -1,3 +1,5 @@
+#[cfg(feature = "gpui-pre")]
+use crate::compat::gpui;
 use crate::compat::gpui::{App, KeyBinding, actions};
 
 pub const KEY_CONTEXT: &str = "MarkdownEditor";

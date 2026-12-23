@@ -582,6 +582,21 @@ impl EditorState {
         true
     }
 
+    /// Return all non-overlapping UTF-8 byte ranges matching `query` in the document.
+    pub fn find_matches(&self, query: &str, case_sensitive: bool) -> Vec<Range<usize>> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let text = self.buffer.as_string();
+        if case_sensitive {
+            text.match_indices(query)
+                .map(|(start, matched)| start..(start + matched.len()))
+                .collect()
+        } else {
+            find_matches_case_insensitive(&text, query)
+        }
+    }
+
     pub fn undo(&mut self) -> bool {
         if let Some(sel) = self.buffer.undo() {
             self.selection = sel;
@@ -657,6 +672,35 @@ fn utf16_offset_to_utf8(s: &str, utf16_offset: usize) -> usize {
         u16_count += ch.len_utf16();
     }
     s.len()
+}
+
+fn find_matches_case_insensitive(text: &str, query: &str) -> Vec<Range<usize>> {
+    let needle = query.to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut lowered = String::with_capacity(text.len());
+    // Map each lowered byte index to the original UTF-8 byte range `(orig_start, orig_end)`.
+    let mut byte_map: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+    for (orig_start, ch) in text.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        for low_ch in ch.to_lowercase() {
+            let start_len = lowered.len();
+            lowered.push(low_ch);
+            for _ in start_len..lowered.len() {
+                byte_map.push((orig_start, orig_end));
+            }
+        }
+    }
+    lowered
+        .match_indices(&needle)
+        .filter_map(|(start, matched)| {
+            let end = start + matched.len();
+            let orig_start = byte_map.get(start)?.0;
+            let orig_end = byte_map.get(end.checked_sub(1)?)?.1;
+            Some(orig_start..orig_end)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -799,5 +843,25 @@ mod tests {
         ));
         assert_eq!(state.document().lines[2].block, BlockKind::CodeFenceEnd);
         assert_eq!(state.document().lines[3].block, BlockKind::Paragraph);
+    }
+
+    #[test]
+    fn find_matches_case_sensitive_and_insensitive_with_cjk() {
+        let state = EditorState::new("医院 A: Pangolin\npangolin 备注 PANGOLIN");
+        assert_eq!(state.find_matches("", false), Vec::<Range<usize>>::new());
+
+        let ci = state.find_matches("pangolin", false);
+        assert_eq!(ci.len(), 3);
+        assert_eq!(state.buffer().slice_bytes(ci[0].clone()), "Pangolin");
+        assert_eq!(state.buffer().slice_bytes(ci[1].clone()), "pangolin");
+        assert_eq!(state.buffer().slice_bytes(ci[2].clone()), "PANGOLIN");
+
+        let cs = state.find_matches("pangolin", true);
+        assert_eq!(cs.len(), 1);
+        assert_eq!(state.buffer().slice_bytes(cs[0].clone()), "pangolin");
+
+        let cjk = state.find_matches("备注", false);
+        assert_eq!(cjk.len(), 1);
+        assert_eq!(state.buffer().slice_bytes(cjk[0].clone()), "备注");
     }
 }

@@ -464,16 +464,30 @@ impl Element for MarkdownEditorElement {
             cx,
         );
 
-        let (theme, options, selection, is_focused, cursor_line) = {
+        let (
+            theme,
+            options,
+            placeholder,
+            is_empty,
+            selection,
+            is_focused,
+            cursor_line,
+            search_matches,
+            active_search_match,
+        ) = {
             let editor = self.editor.read(cx);
             let sel = editor.state.selection();
             let cur_line = editor.state.buffer().byte_to_line(sel.head);
             (
                 editor.theme.clone(),
                 editor.options.clone(),
+                editor.placeholder.clone(),
+                editor.state.buffer().len_bytes() == 0,
                 sel,
                 focus_handle.is_focused(window),
                 cur_line,
+                editor.search_matches.clone(),
+                editor.active_search_match,
             )
         };
 
@@ -626,15 +640,34 @@ impl Element for MarkdownEditorElement {
                 );
             }
 
-            // 5. Selection highlight on this line.
+            // 5a. Search match highlights on this line.
+            if !search_matches.is_empty() {
+                let line_start = line.projected.source_range.start;
+                let line_end = line.projected.source_range.end;
+                let first_match = search_matches.partition_point(|r| r.end <= line_start);
+                for (offset, range) in search_matches[first_match..].iter().enumerate() {
+                    if range.start > line_end {
+                        break;
+                    }
+                    let match_idx = first_match + offset;
+                    let color = if active_search_match == Some(match_idx) {
+                        theme.search_active_match_bg
+                    } else {
+                        theme.search_match_bg
+                    };
+                    paint_line_range_highlight(line, range, color, window);
+                }
+            }
+
+            // 5b. Selection highlight on this line.
             if !sel_range.is_empty()
                 && sel_range.start <= line.projected.source_range.end
                 && sel_range.end >= line.projected.source_range.start
             {
-                paint_line_selection(line, &sel_range, &theme, window);
+                paint_line_range_highlight(line, &sel_range, theme.selection, window);
             }
 
-            // 6. Shaped text (inline backgrounds + glyphs).
+            // 6. Shaped text (inline backgrounds + glyphs) or placeholder when empty.
             if let Some(wrapped) = &line.wrapped_line {
                 let _ = wrapped.paint_background(
                     line.text_origin,
@@ -645,6 +678,36 @@ impl Element for MarkdownEditorElement {
                     cx,
                 );
                 let _ = wrapped.paint(
+                    line.text_origin,
+                    line.line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            } else if is_empty
+                && line.line_index == 0
+                && let Some(ref placeholder_text) = placeholder
+                && !placeholder_text.is_empty()
+            {
+                let run = TextRun {
+                    len: placeholder_text.len(),
+                    font: Font {
+                        family: theme.font_family.clone(),
+                        ..Default::default()
+                    },
+                    color: theme.muted_text,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = text_system.shape_line(
+                    placeholder_text.clone(),
+                    theme.base_font_size,
+                    &[run],
+                    None,
+                );
+                let _ = shaped.paint(
                     line.text_origin,
                     line.line_height,
                     TextAlign::Left,
@@ -989,10 +1052,10 @@ fn paint_block_decorations(
     }
 }
 
-fn paint_line_selection(
+fn paint_line_range_highlight(
     line: &LaidOutLine,
     sel_range: &std::ops::Range<usize>,
-    theme: &MarkdownTheme,
+    color: crate::compat::gpui::Hsla,
     window: &mut Window,
 ) {
     let clamped_start = sel_range.start.max(line.projected.source_range.start);
@@ -1012,7 +1075,7 @@ fn paint_line_selection(
             let width = (end_pos.x - start_pos.x).max(px(6.0));
             window.paint_quad(fill(
                 Bounds::new(line.text_origin + start_pos, size(width, line.line_height)),
-                theme.selection,
+                color,
             ));
         } else {
             // Multi-visual-row wrapped selection within a single logical line.
@@ -1026,7 +1089,7 @@ fn paint_line_selection(
                         line.line_height,
                     ),
                 ),
-                theme.selection,
+                color,
             ));
             // Middle rows
             let mut y = start_pos.y + line.line_height;
@@ -1039,7 +1102,7 @@ fn paint_line_selection(
                             line.line_height,
                         ),
                     ),
-                    theme.selection,
+                    color,
                 ));
                 y += line.line_height;
             }
@@ -1049,14 +1112,14 @@ fn paint_line_selection(
                     point(line.text_origin.x, line.text_origin.y + end_pos.y),
                     size(end_pos.x.max(px(6.0)), line.line_height),
                 ),
-                theme.selection,
+                color,
             ));
         }
     } else if sel_range.end > line.projected.source_range.end {
         // Empty line included in a multi-line selection.
         window.paint_quad(fill(
             Bounds::new(line.text_origin, size(px(10.0), line.line_height)),
-            theme.selection,
+            color,
         ));
     }
 }

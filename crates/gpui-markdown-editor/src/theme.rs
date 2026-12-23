@@ -28,6 +28,8 @@ pub struct MarkdownTheme {
     pub gutter_border: Hsla,
     pub table_header_bg: Hsla,
     pub table_border: Hsla,
+    pub search_match_bg: Hsla,
+    pub search_active_match_bg: Hsla,
     pub is_dark: bool,
 
     pub font_family: SharedString,
@@ -73,6 +75,8 @@ impl MarkdownTheme {
             gutter_border: rgb(0xe5e7eb).into(),
             table_header_bg: rgb(0xf6f8fa).into(),
             table_border: rgb(0xd0d7de).into(),
+            search_match_bg: rgba(0xfacc1566).into(),
+            search_active_match_bg: rgba(0xf9731680).into(),
             is_dark: false,
 
             font_family: ".SystemUIFont".into(),
@@ -112,6 +116,8 @@ impl MarkdownTheme {
             gutter_border: rgb(0x21262d).into(),
             table_header_bg: rgb(0x1c2128).into(),
             table_border: rgb(0x30363d).into(),
+            search_match_bg: rgba(0xeab30840).into(),
+            search_active_match_bg: rgba(0xf973168c).into(),
             is_dark: true,
 
             font_family: ".SystemUIFont".into(),

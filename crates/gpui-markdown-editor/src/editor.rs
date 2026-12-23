@@ -13,7 +13,7 @@ use crate::actions::{
 use crate::compat::gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, EntityInputHandler, FocusHandle, Focusable,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta,
-    ScrollEvent, UTF16Selection, Window, WrappedLine, div, prelude::*, px,
+    ScrollEvent, SharedString, UTF16Selection, Window, WrappedLine, div, prelude::*, px,
 };
 use crate::element::{LineShapeCache, MarkdownEditorElement};
 use crate::theme::MarkdownTheme;
@@ -79,12 +79,17 @@ pub struct MarkdownEditor {
     pub(crate) state: EditorState,
     pub(crate) theme: MarkdownTheme,
     pub(crate) options: EditorOptions,
+    pub(crate) placeholder: Option<SharedString>,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) scroll_y: Rc<Cell<Pixels>>,
     pub(crate) is_selecting: bool,
     pub(crate) last_layout: Rc<RefCell<Rc<EditorLayoutSnapshot>>>,
     pub(crate) line_cache: Rc<RefCell<LineShapeCache>>,
     pub(crate) click_anchor: Rc<RefCell<Option<ClickAnchor>>>,
+    pub(crate) search_query: String,
+    pub(crate) search_case_sensitive: bool,
+    pub(crate) search_matches: Vec<Range<usize>>,
+    pub(crate) active_search_match: Option<usize>,
     on_change: Option<ChangeCallback>,
     on_link_click: Option<LinkClickCallback>,
 }
@@ -95,12 +100,17 @@ impl MarkdownEditor {
             state: EditorState::new(initial_text.as_ref()),
             theme: MarkdownTheme::light(),
             options: EditorOptions::default(),
+            placeholder: None,
             focus_handle: cx.focus_handle(),
             scroll_y: Rc::new(Cell::new(px(0.0))),
             is_selecting: false,
             last_layout: Rc::new(RefCell::new(Rc::new(EditorLayoutSnapshot::default()))),
             line_cache: Rc::new(RefCell::new(LineShapeCache::default())),
             click_anchor: Rc::new(RefCell::new(None)),
+            search_query: String::new(),
+            search_case_sensitive: false,
+            search_matches: Vec::new(),
+            active_search_match: None,
             on_change: None,
             on_link_click: None,
         }
@@ -113,6 +123,11 @@ impl MarkdownEditor {
 
     pub fn with_options(mut self, options: EditorOptions) -> Self {
         self.options = options;
+        self
+    }
+
+    pub fn with_placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
+        self.placeholder = Some(placeholder.into());
         self
     }
 
@@ -135,6 +150,16 @@ impl MarkdownEditor {
         self.scroll_y.set(px(0.0));
         *self.click_anchor.borrow_mut() = None;
         self.line_cache.borrow_mut().clear();
+        self.refresh_search_matches();
+        cx.notify();
+    }
+
+    /// Replace the document text without resetting the current vertical scroll offset.
+    pub fn set_text_preserving_scroll(&mut self, text: impl AsRef<str>, cx: &mut Context<Self>) {
+        self.state.set_text(text.as_ref());
+        *self.click_anchor.borrow_mut() = None;
+        self.line_cache.borrow_mut().clear();
+        self.refresh_search_matches();
         cx.notify();
     }
 
@@ -151,16 +176,145 @@ impl MarkdownEditor {
         &self.options
     }
 
+    pub fn set_options(&mut self, options: EditorOptions, cx: &mut Context<Self>) {
+        self.options = options;
+        cx.notify();
+    }
+
+    pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
+        if self.options.read_only != read_only {
+            self.options.read_only = read_only;
+            cx.notify();
+        }
+    }
+
     pub fn set_show_line_numbers(&mut self, show: bool, cx: &mut Context<Self>) {
         self.options.show_line_numbers = show;
         cx.notify();
+    }
+
+    pub fn placeholder(&self) -> Option<&SharedString> {
+        self.placeholder.as_ref()
+    }
+
+    pub fn set_placeholder(&mut self, placeholder: Option<SharedString>, cx: &mut Context<Self>) {
+        self.placeholder = placeholder;
+        cx.notify();
+    }
+
+    /// Update the active search query, highlight all matches, and jump to the nearest match.
+    /// Returns the total number of matches.
+    pub fn set_search_query(
+        &mut self,
+        query: impl Into<String>,
+        case_sensitive: bool,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        self.search_query = query.into();
+        self.search_case_sensitive = case_sensitive;
+        if self.search_query.is_empty() {
+            self.search_matches.clear();
+            self.active_search_match = None;
+            cx.notify();
+            return 0;
+        }
+        self.search_matches = self
+            .state
+            .find_matches(&self.search_query, self.search_case_sensitive);
+        if self.search_matches.is_empty() {
+            self.active_search_match = None;
+        } else {
+            let cursor = self.state.cursor();
+            let idx = self
+                .search_matches
+                .iter()
+                .position(|r| r.start >= cursor)
+                .unwrap_or(0);
+            self.select_search_match(idx);
+        }
+        cx.notify();
+        self.search_matches.len()
+    }
+
+    /// Clear the active search query and all search highlights.
+    pub fn clear_search(&mut self, cx: &mut Context<Self>) {
+        if !self.search_query.is_empty() || !self.search_matches.is_empty() {
+            self.search_query.clear();
+            self.search_matches.clear();
+            self.active_search_match = None;
+            cx.notify();
+        }
+    }
+
+    pub fn search_query(&self) -> &str {
+        &self.search_query
+    }
+
+    pub fn search_matches(&self) -> &[Range<usize>] {
+        &self.search_matches
+    }
+
+    pub fn active_search_match(&self) -> Option<usize> {
+        self.active_search_match
+    }
+
+    /// Jump to the next search match (wrapping around) and return its 0-based index.
+    pub fn next_search_match(&mut self, cx: &mut Context<Self>) -> Option<usize> {
+        if self.search_matches.is_empty() {
+            return None;
+        }
+        let next_idx = match self.active_search_match {
+            Some(i) => (i + 1) % self.search_matches.len(),
+            None => 0,
+        };
+        self.select_search_match(next_idx);
+        cx.notify();
+        Some(next_idx)
+    }
+
+    /// Jump to the previous search match (wrapping around) and return its 0-based index.
+    pub fn prev_search_match(&mut self, cx: &mut Context<Self>) -> Option<usize> {
+        if self.search_matches.is_empty() {
+            return None;
+        }
+        let prev_idx = match self.active_search_match {
+            Some(0) | None => self.search_matches.len() - 1,
+            Some(i) => i - 1,
+        };
+        self.select_search_match(prev_idx);
+        cx.notify();
+        Some(prev_idx)
+    }
+
+    fn select_search_match(&mut self, idx: usize) {
+        if let Some(range) = self.search_matches.get(idx).cloned() {
+            self.active_search_match = Some(idx);
+            self.state.set_selection(range.start, range.end);
+            *self.click_anchor.borrow_mut() = None;
+            self.ensure_cursor_visible();
+        }
+    }
+
+    fn refresh_search_matches(&mut self) {
+        if self.search_query.is_empty() {
+            self.search_matches.clear();
+            self.active_search_match = None;
+            return;
+        }
+        self.search_matches = self
+            .state
+            .find_matches(&self.search_query, self.search_case_sensitive);
+        self.active_search_match = self.active_search_match.and_then(|idx| {
+            (!self.search_matches.is_empty()).then_some(idx.min(self.search_matches.len() - 1))
+        });
     }
 
     pub fn state(&self) -> &EditorState {
         &self.state
     }
 
-    fn emit_change(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn emit_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_search_matches();
         if let Some(cb) = &self.on_change {
             let text = self.state.text();
             cb(&text, window, cx);
